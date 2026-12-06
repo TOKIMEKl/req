@@ -2842,13 +2842,14 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 		res.Body = compress.NewGzipReader(res.Body)
 		res.Uncompressed = true
 	} else if cs.cc.t.AutoDecompression {
-		contentEncoding := res.Header.Get("Content-Encoding")
-		if contentEncoding != "" {
+		// Only rewrite the headers when the body is actually decoded: an
+		// unsupported, stacked or "identity" coding is passed through.
+		if coding, ok := compress.Normalize(res.Header.Values("Content-Encoding")); ok {
 			res.Header.Del("Content-Encoding")
 			res.Header.Del("Content-Length")
 			res.ContentLength = -1
 			res.Uncompressed = true
-			res.Body = compress.NewCompressReader(res.Body, contentEncoding)
+			res.Body = compress.NewCompressReader(res.Body, coding)
 		}
 	}
 

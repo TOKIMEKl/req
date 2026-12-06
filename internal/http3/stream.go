@@ -388,6 +388,7 @@ func (s *RequestStream) ReadResponse() (*http.Response, error) {
 	if (isInformational || isNoContent || isSuccessfulConnect) && res.ContentLength == -1 {
 		res.ContentLength = 0
 	}
+	s.responseBody = respBody
 	if s.requestedGzip && res.Header.Get("Content-Encoding") == "gzip" {
 		res.Header.Del("Content-Encoding")
 		res.Header.Del("Content-Length")
@@ -395,16 +396,17 @@ func (s *RequestStream) ReadResponse() (*http.Response, error) {
 		s.responseBody = compress.NewGzipReader(respBody)
 		res.Uncompressed = true
 	} else if s.AutoDecompression {
-		contentEncoding := res.Header.Get("Content-Encoding")
-		if contentEncoding != "" {
+		// Only rewrite the headers when the body is actually decoded. (The
+		// decoded body used to be assigned to res.Body and then replaced
+		// by the unset s.responseBody, leaving every response without a
+		// body.)
+		if coding, ok := compress.Normalize(res.Header.Values("Content-Encoding")); ok {
 			res.Header.Del("Content-Encoding")
 			res.Header.Del("Content-Length")
 			res.ContentLength = -1
 			res.Uncompressed = true
-			res.Body = compress.NewCompressReader(respBody, contentEncoding)
+			s.responseBody = compress.NewCompressReader(respBody, coding)
 		}
-	} else {
-		s.responseBody = respBody
 	}
 	res.Body = s.responseBody
 	return res, nil

@@ -6,41 +6,23 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+// ZstdReader decodes the "zstd" content coding.
 type ZstdReader struct {
-	Body io.ReadCloser // underlying Response.Body
-	zr   *zstd.Decoder // lazily-initialized zstd reader
-	zerr error         // sticky error
+	reader
 }
 
 func NewZstdReader(body io.ReadCloser) *ZstdReader {
-	return &ZstdReader{Body: body}
+	return &ZstdReader{reader{Body: body, newDecoder: newZstdDecoder}}
 }
 
-func (zr *ZstdReader) Read(p []byte) (n int, err error) {
-	if zr.zerr != nil {
-		return 0, zr.zerr
+func newZstdDecoder(src io.Reader) (io.Reader, func(), error) {
+	// Decode synchronously. The default (concurrent) decoder reads ahead
+	// from the body in background goroutines and its Close waits for them,
+	// so closing a streamed response blocked for as long as the server sent
+	// nothing, and the goroutines kept the body busy.
+	zr, err := zstd.NewReader(src, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return nil, nil, err
 	}
-	if zr.zr == nil {
-		zr.zr, err = zstd.NewReader(zr.Body)
-		if err != nil {
-			zr.zerr = err
-			return 0, err
-		}
-	}
-	return zr.zr.Read(p)
-}
-
-func (zr *ZstdReader) Close() error {
-	if zr.zr != nil {
-		zr.zr.Close()
-	}
-	return zr.Body.Close()
-}
-
-func (zr *ZstdReader) GetUnderlyingBody() io.ReadCloser {
-	return zr.Body
-}
-
-func (zr *ZstdReader) SetUnderlyingBody(body io.ReadCloser) {
-	zr.Body = body
+	return zr, zr.Close, nil
 }

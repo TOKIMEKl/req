@@ -3058,13 +3058,14 @@ func (pc *persistConn) readLoop() {
 			resp.ContentLength = -1
 			resp.Uncompressed = true
 		} else if pc.t.AutoDecompression {
-			contentEncoding := resp.Header.Get("Content-Encoding")
-			if contentEncoding != "" {
+			// Only rewrite the headers when the body is actually decoded:
+			// an unsupported, stacked or "identity" coding is passed through.
+			if coding, ok := compress.Normalize(resp.Header.Values("Content-Encoding")); ok {
 				resp.Header.Del("Content-Encoding")
 				resp.Header.Del("Content-Length")
 				resp.ContentLength = -1
 				resp.Uncompressed = true
-				resp.Body = compress.NewCompressReader(resp.Body, contentEncoding)
+				resp.Body = compress.NewCompressReader(resp.Body, coding)
 			}
 		}
 

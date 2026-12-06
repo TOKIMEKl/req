@@ -1,41 +1,43 @@
 package compress
 
 import (
+	"bufio"
 	"compress/flate"
+	"compress/zlib"
 	"io"
 )
 
+// DeflateReader decodes the "deflate" content coding. Per RFC 9110 that is
+// the zlib format (RFC 1950), which is what most servers send, but some send
+// raw deflate data (RFC 1951); like browsers, both are accepted.
 type DeflateReader struct {
-	Body io.ReadCloser // underlying Response.Body
-	dr   io.ReadCloser // lazily-initialized deflate reader
-	derr error         // sticky error
+	reader
 }
 
 func NewDeflateReader(body io.ReadCloser) *DeflateReader {
-	return &DeflateReader{Body: body}
+	return &DeflateReader{reader{Body: body, newDecoder: newDeflateDecoder}}
 }
 
-func (df *DeflateReader) Read(p []byte) (n int, err error) {
-	if df.derr != nil {
-		return 0, df.derr
+func newDeflateDecoder(src io.Reader) (io.Reader, func(), error) {
+	br := bufio.NewReader(src)
+	hdr, err := br.Peek(2)
+	switch {
+	case len(hdr) == 0 && err == io.EOF:
+		return eofReader{}, nil, nil
+	case len(hdr) == 2 && isZlibHeader(hdr):
+		zr, err := zlib.NewReader(br)
+		if err != nil {
+			return nil, nil, err
+		}
+		return zr, func() { zr.Close() }, nil
 	}
-	if df.dr == nil {
-		df.dr = flate.NewReader(df.Body)
-	}
-	return df.dr.Read(p)
+	fr := flate.NewReader(br)
+	return fr, func() { fr.Close() }, nil
 }
 
-func (df *DeflateReader) Close() error {
-	if df.dr != nil {
-		return df.dr.Close()
-	}
-	return df.Body.Close()
-}
-
-func (df *DeflateReader) GetUnderlyingBody() io.ReadCloser {
-	return df.Body
-}
-
-func (df *DeflateReader) SetUnderlyingBody(body io.ReadCloser) {
-	df.Body = body
+// isZlibHeader reports whether h starts a zlib stream (RFC 1950): the
+// compression method is 8 (deflate) with a window of at most 32 KiB, and
+// CMF*256+FLG is a multiple of 31.
+func isZlibHeader(h []byte) bool {
+	return h[0]&0x0f == 8 && h[0]>>4 <= 7 && (uint16(h[0])<<8|uint16(h[1]))%31 == 0
 }
