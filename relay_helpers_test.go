@@ -97,6 +97,10 @@ type countingProxy struct {
 	// sends without ever answering the handshake.
 	hang atomic.Bool
 
+	// hosts maps host names to addresses for upstream dials (the proxy's
+	// own DNS), set before use.
+	hosts map[string]string
+
 	mu        sync.Mutex
 	accepted  int
 	tunnels   int
@@ -243,7 +247,11 @@ func (p *countingProxy) handle(c net.Conn) {
 	if err != nil {
 		return
 	}
-	up, err := net.DialTimeout("tcp", target, 5*time.Second)
+	dialAddr := target
+	if host, port, err := net.SplitHostPort(target); err == nil && p.hosts[host] != "" {
+		dialAddr = net.JoinHostPort(p.hosts[host], port)
+	}
+	up, err := net.DialTimeout("tcp", dialAddr, 5*time.Second)
 	if err != nil {
 		reply(false)
 		return

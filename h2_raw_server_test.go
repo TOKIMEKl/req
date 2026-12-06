@@ -54,6 +54,7 @@ type rawH2Server struct {
 
 	mu          sync.Mutex
 	violations  []string
+	pings       int // PING frames received from the client (not ACKs)
 	pushes      int // PUSH_PROMISE frames sent
 	pushesReset int // promised streams the client reset
 	requests    int
@@ -356,6 +357,9 @@ func (s *rawH2Server) serveConn(nc net.Conn) {
 			}
 		case *xhttp2.PingFrame:
 			if !f.IsAck() {
+				s.mu.Lock()
+				s.pings++
+				s.mu.Unlock()
 				c.fr.WritePing(true, f.Data)
 			}
 		case *xhttp2.RSTStreamFrame:
