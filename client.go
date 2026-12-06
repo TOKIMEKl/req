@@ -1227,89 +1227,17 @@ func (c *Client) SetTLSFingerprintRandomized() *Client {
 	return c.SetTLSFingerprint(utls.HelloRandomized)
 }
 
-// uTLSConn is wrapper of UConn which implements the net.Conn interface.
-type uTLSConn struct {
-	*utls.UConn
-}
-
-func (conn *uTLSConn) ConnectionState() tls.ConnectionState {
-	cs := conn.Conn.ConnectionState()
-	return tls.ConnectionState{
-		Version:                     cs.Version,
-		HandshakeComplete:           cs.HandshakeComplete,
-		DidResume:                   cs.DidResume,
-		CipherSuite:                 cs.CipherSuite,
-		NegotiatedProtocol:          cs.NegotiatedProtocol,
-		NegotiatedProtocolIsMutual:  cs.NegotiatedProtocolIsMutual,
-		ServerName:                  cs.ServerName,
-		PeerCertificates:            cs.PeerCertificates,
-		VerifiedChains:              cs.VerifiedChains,
-		SignedCertificateTimestamps: cs.SignedCertificateTimestamps,
-		OCSPResponse:                cs.OCSPResponse,
-		TLSUnique:                   cs.TLSUnique,
-	}
-}
-
 // SetTLSFingerprint set the tls fingerprint for tls handshake, will use utls
 // (https://github.com/refraction-networking/utls) to perform the tls handshake,
 // which uses the specified clientHelloID to simulate the tls fingerprint.
+// Certificate verification, server name and ALPN follow TLSClientConfig (see
+// NewUTLSHandshake). Sessions are not resumed; use SetUTLSProfile for that.
 // Note this is valid for HTTP1 and HTTP2, not HTTP3.
 func (c *Client) SetTLSFingerprint(clientHelloID utls.ClientHelloID) *Client {
-	c.setTLSFingerprint(clientHelloID, nil)
-	return c
-}
-func (c *Client) setTLSFingerprint(clientHelloID utls.ClientHelloID, uTLSConnApply func(*uTLSConn) error) *Client {
-	fn := func(ctx context.Context, addr string, plainConn net.Conn) (conn net.Conn, tlsState *tls.ConnectionState, err error) {
-		colonPos := strings.LastIndex(addr, ":")
-		if colonPos == -1 {
-			colonPos = len(addr)
-		}
-		hostname := addr[:colonPos]
-		tlsConfig := c.GetTLSClientConfig()
-		utlsConfig := &utls.Config{
-			ServerName:                  hostname,
-			Rand:                        tlsConfig.Rand,
-			Time:                        tlsConfig.Time,
-			RootCAs:                     tlsConfig.RootCAs,
-			NextProtos:                  tlsConfig.NextProtos,
-			ClientCAs:                   tlsConfig.ClientCAs,
-			InsecureSkipVerify:          tlsConfig.InsecureSkipVerify,
-			CipherSuites:                tlsConfig.CipherSuites,
-			SessionTicketsDisabled:      tlsConfig.SessionTicketsDisabled,
-			MinVersion:                  tlsConfig.MinVersion,
-			MaxVersion:                  tlsConfig.MaxVersion,
-			DynamicRecordSizingDisabled: tlsConfig.DynamicRecordSizingDisabled,
-			KeyLogWriter:                tlsConfig.KeyLogWriter,
-		}
-		uconn := &uTLSConn{utls.UClient(plainConn, utlsConfig, clientHelloID)}
-		if uTLSConnApply != nil {
-			if err = uTLSConnApply(uconn); err != nil {
-				return
-			}
-		}
-		err = uconn.HandshakeContext(ctx)
-		if err != nil {
-			return
-		}
-		cs := uconn.Conn.ConnectionState()
-		conn = uconn
-		tlsState = &tls.ConnectionState{
-			Version:                     cs.Version,
-			HandshakeComplete:           cs.HandshakeComplete,
-			DidResume:                   cs.DidResume,
-			CipherSuite:                 cs.CipherSuite,
-			NegotiatedProtocol:          cs.NegotiatedProtocol,
-			NegotiatedProtocolIsMutual:  cs.NegotiatedProtocolIsMutual,
-			ServerName:                  cs.ServerName,
-			PeerCertificates:            cs.PeerCertificates,
-			VerifiedChains:              cs.VerifiedChains,
-			SignedCertificateTimestamps: cs.SignedCertificateTimestamps,
-			OCSPResponse:                cs.OCSPResponse,
-			TLSUnique:                   cs.TLSUnique,
-		}
-		return
-	}
-	c.Transport.SetTLSHandshake(fn)
+	c.Transport.SetTLSHandshake(NewUTLSHandshake(UTLSProfile{
+		ClientHelloID:            clientHelloID,
+		DisableSessionResumption: true,
+	}))
 	return c
 }
 
@@ -1319,10 +1247,13 @@ func (c *Client) setTLSFingerprint(clientHelloID utls.ClientHelloID, uTLSConnApp
 // (https://github.com/refraction-networking/utls) to perform the tls handshake.
 // Note this is valid for HTTP1 and HTTP2, not HTTP3.
 func (c *Client) SetTLSFingerprintSpec(fn func() utls.ClientHelloSpec) *Client {
-	c.setTLSFingerprint(utls.HelloCustom, func(conn *uTLSConn) error {
-		spec := fn()
-		return conn.ApplyPreset(&spec)
-	})
+	c.Transport.SetTLSHandshake(NewUTLSHandshake(UTLSProfile{
+		ClientHelloSpec: func() (*utls.ClientHelloSpec, error) {
+			spec := fn()
+			return &spec, nil
+		},
+		DisableSessionResumption: true,
+	}))
 	return c
 }
 

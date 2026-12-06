@@ -2367,7 +2367,7 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 				return nil, wrapErr(err)
 			}
 			if t.TLSHandshakeContext != nil && cm.proxyURL == nil {
-				err = t.customTlsHandshake(ctx, trace, firstTLSHost, pconn)
+				err = t.customTlsHandshake(withTLSDialInfo(ctx, t, cm), trace, firstTLSHost, pconn)
 				if err != nil {
 					return nil, err
 				}
@@ -2507,7 +2507,7 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 
 	if cm.proxyURL != nil && cm.targetScheme == "https" {
 		if t.TLSHandshakeContext != nil {
-			err := t.customTlsHandshake(ctx, trace, cm.tlsHost(), pconn)
+			err := t.customTlsHandshake(withTLSDialInfo(ctx, t, cm), trace, cm.tlsHost(), pconn)
 			if err != nil {
 				return nil, err
 			}
