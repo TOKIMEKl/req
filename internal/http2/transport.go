@@ -2162,12 +2162,22 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 		return nil, fmt.Errorf("invalid HTTP trailer %s", err)
 	}
 
+	// The request's own orders win over the transport's default orders.
+	pseudoOrder := req.Header[header.PseudoHeaderOderKey]
+	if len(pseudoOrder) == 0 && cc.t.Options != nil {
+		pseudoOrder = cc.t.PseudoHeaderOrder
+	}
+	headerOrder := req.Header[header.HeaderOderKey]
+	if len(headerOrder) == 0 && cc.t.Options != nil {
+		headerOrder = cc.t.HeaderOrder
+	}
+
 	enumerateHeaders := func(f func(name, value string)) {
 		var writeHeader func(name string, value ...string)
 		var kvs []header.KeyValues
 		sort := false
 
-		if req.Header != nil && len(req.Header[header.PseudoHeaderOderKey]) > 0 {
+		if len(pseudoOrder) > 0 {
 			writeHeader = func(name string, value ...string) {
 				kvs = append(kvs, header.KeyValues{
 					Key:    name,
@@ -2199,7 +2209,7 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 			writeHeader(":scheme", req.URL.Scheme)
 		}
 		if sort {
-			header.SortKeyValues(kvs, req.Header[header.PseudoHeaderOderKey])
+			header.SortKeyValues(kvs, pseudoOrder)
 			for _, kv := range kvs {
 				for _, v := range kv.Values {
 					f(kv.Key, v)
@@ -2207,7 +2217,7 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 			}
 		}
 
-		if req.Header != nil && len(req.Header[header.HeaderOderKey]) > 0 {
+		if len(headerOrder) > 0 {
 			sort = true
 			kvs = nil
 			writeHeader = func(name string, value ...string) {
@@ -2288,7 +2298,7 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 		}
 
 		if sort {
-			header.SortKeyValues(kvs, req.Header[header.HeaderOderKey])
+			header.SortKeyValues(kvs, headerOrder)
 			for _, kv := range kvs {
 				for _, v := range kv.Values {
 					f(kv.Key, v)

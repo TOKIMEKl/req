@@ -30,6 +30,9 @@ type requestWriter struct {
 	mutex     sync.Mutex
 	encoder   *qpack.Encoder
 	headerBuf *bytes.Buffer
+	// headerOrder and pseudoHeaderOrder return the transport's default
+	// header orders (may be nil).
+	headerOrder, pseudoHeaderOrder func() []string
 }
 
 func newRequestWriter() *requestWriter {
@@ -147,11 +150,21 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 		}
 	}
 
+	// The request's own orders win over the transport's default orders.
+	pseudoOrder := req.Header[reqheader.PseudoHeaderOderKey]
+	if len(pseudoOrder) == 0 && w.pseudoHeaderOrder != nil {
+		pseudoOrder = w.pseudoHeaderOrder()
+	}
+	headerOrder := req.Header[reqheader.HeaderOderKey]
+	if len(headerOrder) == 0 && w.headerOrder != nil {
+		headerOrder = w.headerOrder()
+	}
+
 	enumerateHeaders := func(f func(name, value string)) {
 		var writeHeader func(name string, value ...string)
 		var kvs []reqheader.KeyValues
 		sort := false
-		if req.Header != nil && len(req.Header[reqheader.PseudoHeaderOderKey]) > 0 {
+		if len(pseudoOrder) > 0 {
 			writeHeader = func(name string, value ...string) {
 				kvs = append(kvs, reqheader.KeyValues{
 					Key:    name,
@@ -182,7 +195,7 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 		}
 
 		if sort {
-			reqheader.SortKeyValues(kvs, req.Header[reqheader.PseudoHeaderOderKey])
+			reqheader.SortKeyValues(kvs, pseudoOrder)
 			for _, kv := range kvs {
 				for _, v := range kv.Values {
 					f(kv.Key, v)
@@ -190,7 +203,7 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 			}
 		}
 
-		if req.Header != nil && len(req.Header[reqheader.HeaderOderKey]) > 0 {
+		if len(headerOrder) > 0 {
 			sort = true
 			kvs = nil
 			writeHeader = func(name string, value ...string) {
@@ -247,7 +260,7 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 		}
 
 		if sort {
-			reqheader.SortKeyValues(kvs, req.Header[reqheader.HeaderOderKey])
+			reqheader.SortKeyValues(kvs, headerOrder)
 			for _, kv := range kvs {
 				for _, v := range kv.Values {
 					f(kv.Key, v)

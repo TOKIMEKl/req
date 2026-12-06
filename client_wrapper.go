@@ -447,6 +447,12 @@ func SetCommonPseudoHeaderOder(keys ...string) *Client {
 	return defaultClient.SetCommonPseudoHeaderOder(keys...)
 }
 
+// SetCommonPseudoHeaderOrder is a global wrapper methods which delegated
+// to the default client's Client.SetCommonPseudoHeaderOrder.
+func SetCommonPseudoHeaderOrder(keys ...string) *Client {
+	return defaultClient.SetCommonPseudoHeaderOrder(keys...)
+}
+
 // SetHTTP2SettingsFrame is a global wrapper methods which delegated
 // to the default client's Client.SetHTTP2SettingsFrame.
 func SetHTTP2SettingsFrame(settings ...http2.Setting) *Client {

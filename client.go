@@ -947,7 +947,9 @@ func (c *Client) SetCommonHeadersNonCanonical(hdrs map[string]string) *Client {
 }
 
 // SetCommonHeaderOrder set the order of the http header requests fired from the
-// client (case-insensitive).
+// client (case-insensitive). A request's own order (Request.SetHeaderOrder)
+// takes precedence; header fields that are not listed follow the listed
+// ones, sorted by name. Calling it again replaces the order.
 // For example:
 //
 //	client.R().SetCommonHeaderOrder(
@@ -957,20 +959,13 @@ func (c *Client) SetCommonHeadersNonCanonical(hdrs map[string]string) *Client {
 //	    "accept-encoding",
 //	).Get(url
 func (c *Client) SetCommonHeaderOrder(keys ...string) *Client {
-	c.Transport.WrapRoundTripFunc(func(rt http.RoundTripper) HttpRoundTripFunc {
-		return func(req *http.Request) (resp *http.Response, err error) {
-			if req.Header == nil {
-				req.Header = make(http.Header)
-			}
-			req.Header[HeaderOderKey] = keys
-			return rt.RoundTrip(req)
-		}
-	})
+	c.Transport.SetCommonHeaderOrder(keys...)
 	return c
 }
 
 // SetCommonPseudoHeaderOder set the order of the pseudo http header requests fired
-// from the client (case-insensitive).
+// from the client (case-insensitive). A request's own order
+// (Request.SetPseudoHeaderOrder) takes precedence.
 // Note this is only valid for http2 and http3.
 // For example:
 //
@@ -981,16 +976,13 @@ func (c *Client) SetCommonHeaderOrder(keys ...string) *Client {
 //	    ":method",
 //	)
 func (c *Client) SetCommonPseudoHeaderOder(keys ...string) *Client {
-	c.Transport.WrapRoundTripFunc(func(rt http.RoundTripper) HttpRoundTripFunc {
-		return func(req *http.Request) (resp *http.Response, err error) {
-			if req.Header == nil {
-				req.Header = make(http.Header)
-			}
-			req.Header[PseudoHeaderOderKey] = keys
-			return rt.RoundTrip(req)
-		}
-	})
+	c.Transport.SetCommonPseudoHeaderOrder(keys...)
 	return c
+}
+
+// SetCommonPseudoHeaderOrder is SetCommonPseudoHeaderOder, correctly spelled.
+func (c *Client) SetCommonPseudoHeaderOrder(keys ...string) *Client {
+	return c.SetCommonPseudoHeaderOder(keys...)
 }
 
 // SetHTTP2SettingsFrame set the ordered http2 settings frame.

@@ -102,6 +102,10 @@ func newClientConn(
 	}
 	c.decoder = qpack.NewDecoder()
 	c.requestWriter = newRequestWriter()
+	if opts != nil {
+		c.requestWriter.headerOrder = func() []string { return opts.HeaderOrder }
+		c.requestWriter.pseudoHeaderOrder = func() []string { return opts.PseudoHeaderOrder }
+	}
 	c.conn = newConnection(
 		conn.Context(),
 		conn,

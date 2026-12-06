@@ -2,6 +2,7 @@ package header
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -59,11 +60,16 @@ func TestSortKeyValuesUnorderedFallback(t *testing.T) {
 		{Key: "A-Custom", Values: []string{"a"}},
 		{Key: "Content-Type", Values: []string{"text/html"}},
 	}
-	// Only Content-Type is in orderedKeys, others should retain relative order
+	// Listed keys come first; unlisted keys follow, sorted by name.
 	orderedKeys := []string{"Content-Type"}
 	SortKeyValues(kvs, orderedKeys)
-	// Content-Type should not necessarily be first since sort is stable
-	// for items not in the order map (they keep their comparison indices)
+	var got []string
+	for _, kv := range kvs {
+		got = append(got, kv.Key)
+	}
+	if want := "Content-Type,A-Custom,Z-Custom"; strings.Join(got, ",") != want {
+		t.Fatalf("got %v, want %s", got, want)
+	}
 }
 
 func TestConstants(t *testing.T) {

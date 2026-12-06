@@ -10,31 +10,34 @@ type KeyValues struct {
 	Values []string
 }
 
-type sorter struct {
-	order map[string]int
-	kvs   []KeyValues
-}
-
-func (s *sorter) Len() int      { return len(s.kvs) }
-func (s *sorter) Swap(i, j int) { s.kvs[i], s.kvs[j] = s.kvs[j], s.kvs[i] }
-func (s *sorter) Less(i, j int) bool {
-	if index, ok := s.order[textproto.CanonicalMIMEHeaderKey(s.kvs[i].Key)]; ok {
-		i = index
-	}
-	if index, ok := s.order[textproto.CanonicalMIMEHeaderKey(s.kvs[j].Key)]; ok {
-		j = index
-	}
-	return i < j
-}
-
+// SortKeyValues orders kvs by orderedKeys (case-insensitive): the listed
+// keys come first, in the listed order, followed by the keys that are not
+// listed, sorted by name. The result is deterministic, which matters for
+// fingerprints: the previous comparator ranked unlisted keys by their
+// current position in the slice, i.e. inconsistently while sorting, and
+// HTTP/2 enumerates headers from a map in random order.
 func SortKeyValues(kvs []KeyValues, orderedKeys []string) {
-	order := make(map[string]int)
+	order := make(map[string]int, len(orderedKeys))
 	for i, key := range orderedKeys {
-		order[textproto.CanonicalMIMEHeaderKey(key)] = i
+		k := textproto.CanonicalMIMEHeaderKey(key)
+		if _, dup := order[k]; !dup {
+			order[k] = i
+		}
 	}
-	s := &sorter{
-		order: order,
-		kvs:   kvs,
+	unlisted := len(orderedKeys)
+	rank := func(kv KeyValues) (int, string) {
+		k := textproto.CanonicalMIMEHeaderKey(kv.Key)
+		if i, ok := order[k]; ok {
+			return i, k
+		}
+		return unlisted, k
 	}
-	sort.Sort(s)
+	sort.SliceStable(kvs, func(i, j int) bool {
+		ri, ki := rank(kvs[i])
+		rj, kj := rank(kvs[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return ri == unlisted && ki < kj
+	})
 }

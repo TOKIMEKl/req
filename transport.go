@@ -444,6 +444,28 @@ func (t *Transport) SetHTTP2WriteByteTimeout(timeout time.Duration) *Transport {
 	return t
 }
 
+// SetCommonHeaderOrder sets the default order of request header fields
+// (case-insensitive) for HTTP/1.1, HTTP/2 and HTTP/3. It applies to requests
+// that do not carry their own order (Request.SetHeaderOrder, or
+// HeaderOderKey in an http.Request's Header), which always take precedence.
+// Header fields that are not listed follow the listed ones, sorted by name.
+// The order control keys are never sent. Calling it again replaces the
+// order; no keys disables it.
+func (t *Transport) SetCommonHeaderOrder(keys ...string) *Transport {
+	t.HeaderOrder = append([]string(nil), keys...)
+	return t
+}
+
+// SetCommonPseudoHeaderOrder sets the default order of the HTTP/2 and HTTP/3
+// pseudo-header fields (":method", ":authority", ":scheme", ":path"). It
+// applies to requests that do not carry their own order
+// (Request.SetPseudoHeaderOrder, or PseudoHeaderOderKey in an http.Request's
+// Header), which always take precedence.
+func (t *Transport) SetCommonPseudoHeaderOrder(keys ...string) *Transport {
+	t.PseudoHeaderOrder = append([]string(nil), keys...)
+	return t
+}
+
 // SetHTTP2SettingsFrame set the ordered http2 settings frame.
 func (t *Transport) SetHTTP2SettingsFrame(settings ...http2.Setting) *Transport {
 	t.t2.Settings = settings
@@ -3432,7 +3454,12 @@ func (pc *persistConn) writeRequest(r *http.Request, w io.Writer, usingProxy boo
 	var kvs []header.KeyValues
 	sort := false
 
-	if r.Header != nil && len(r.Header[header.HeaderOderKey]) > 0 {
+	// The request's own order wins over the transport's default order.
+	headerOrder := r.Header[header.HeaderOderKey]
+	if len(headerOrder) == 0 {
+		headerOrder = pc.t.HeaderOrder
+	}
+	if len(headerOrder) > 0 {
 		writeHeader = func(key string, values ...string) error {
 			kvs = append(kvs, header.KeyValues{
 				Key:    key,
@@ -3486,7 +3513,7 @@ func (pc *persistConn) writeRequest(r *http.Request, w io.Writer, usingProxy boo
 	}
 
 	if sort { // sort and write headers
-		header.SortKeyValues(kvs, r.Header[header.HeaderOderKey])
+		header.SortKeyValues(kvs, headerOrder)
 		for _, kv := range kvs {
 			_writeHeader(kv.Key, kv.Values...)
 		}

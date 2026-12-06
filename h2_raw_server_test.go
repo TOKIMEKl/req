@@ -48,6 +48,9 @@ type rawH2Server struct {
 	AfterResponse func(c *rawH2Conn, streamID uint32, n int)
 	// ExtraResponseHeaders are added to every response (name, value, ...).
 	ExtraResponseHeaders []string
+	// OnHeaders, if set, receives the decoded request header fields of
+	// every request, in wire order.
+	OnHeaders func(fields []hpack.HeaderField)
 
 	mu          sync.Mutex
 	violations  []string
@@ -310,6 +313,9 @@ func (s *rawH2Server) serveConn(nc net.Conn) {
 			}
 			if c.goingAway && f.StreamID > c.goAwayLastID {
 				continue // refused by our GOAWAY; the client retries it
+			}
+			if s.OnHeaders != nil {
+				s.OnHeaders(append([]hpack.HeaderField(nil), f.Fields...))
 			}
 			st := c.streams[f.StreamID]
 			if st == nil {

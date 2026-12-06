@@ -174,6 +174,15 @@ type Options struct {
 	// If zero, a default (currently 4KB) is used.
 	ReadBufferSize int
 
+	// HeaderOrder and PseudoHeaderOrder are the default orders of the
+	// request header fields and of the HTTP/2 and HTTP/3 pseudo-header
+	// fields (case-insensitive). They apply to requests that do not carry
+	// their own order (req.HeaderOderKey / req.PseudoHeaderOderKey in the
+	// request header, as set by Request.SetHeaderOrder and
+	// Request.SetPseudoHeaderOrder), which always take precedence.
+	HeaderOrder       []string
+	PseudoHeaderOrder []string
+
 	// Debugf is the optional debug function.
 	Debugf func(format string, v ...any)
 
