@@ -119,6 +119,12 @@ type Transport struct {
 	// waiting for their turn.
 	StrictMaxConcurrentStreams bool
 
+	// SingleConnPerHost, if true, keeps a single connection per host: like
+	// StrictMaxConcurrentStreams, connections report that they can take new
+	// requests when they reached the server's SETTINGS_MAX_CONCURRENT_STREAMS
+	// (requests wait for a free stream), so no other connection is opened.
+	SingleConnPerHost bool
+
 	// IdleConnTimeout is the maximum amount of time an idle
 	// (keep-alive) connection will remain idle before closing
 	// itself.
@@ -1098,7 +1104,7 @@ func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
 		return
 	}
 	var maxConcurrentOkay bool
-	if cc.t.StrictMaxConcurrentStreams {
+	if cc.t.StrictMaxConcurrentStreams || cc.t.SingleConnPerHost {
 		// We'll tell the caller we can take a new request to
 		// prevent the caller from dialing a new TCP
 		// connection, but then we'll block later before
@@ -1635,7 +1641,26 @@ func (cs *clientStream) encodeAndWriteHeaders(req *http.Request, dumps []*dump.D
 	cc := cs.cc
 	ctx := cs.ctx
 
-	cc.wmu.Lock()
+	// The stream got its slot under the stream limit known when it was
+	// created; if the peer lowered SETTINGS_MAX_CONCURRENT_STREAMS since
+	// (typically its initial SETTINGS arriving while the first requests on
+	// a connection are being sent), wait for a slot before opening the
+	// stream. Checking under wmu is exact: SETTINGS processing holds wmu
+	// until its ACK is written, and the peer enforces the new limit from
+	// that ACK on. Net/http's server answers an excess stream with
+	// PROTOCOL_ERROR, which makes the connection unusable. Only this
+	// stream can be waiting here (reqHeaderMu), so stream IDs are still
+	// opened in order.
+	for {
+		cc.wmu.Lock()
+		if cs.fitsStreamLimit() {
+			break
+		}
+		cc.wmu.Unlock()
+		if err := cs.awaitStreamLimit(); err != nil {
+			return err
+		}
+	}
 	defer cc.wmu.Unlock()
 
 	// If the request was canceled while waiting for cc.mu, just quit.
@@ -1746,6 +1771,39 @@ func (cs *clientStream) cleanupWriteRequest(err error) {
 	}
 
 	close(cs.donec)
+}
+
+// fitsStreamLimit reports whether the open streams, including cs, are
+// within the peer's SETTINGS_MAX_CONCURRENT_STREAMS.
+func (cs *clientStream) fitsStreamLimit() bool {
+	cc := cs.cc
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	return int64(len(cc.streams)) <= int64(cc.maxConcurrentStreams)
+}
+
+// awaitStreamLimit waits until the open streams, including cs, are within
+// the peer's SETTINGS_MAX_CONCURRENT_STREAMS, or the stream is aborted.
+func (cs *clientStream) awaitStreamLimit() error {
+	cc := cs.cc
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	for int64(len(cc.streams)) > int64(cc.maxConcurrentStreams) {
+		if cc.closed {
+			return errClientConnClosed
+		}
+		select {
+		case <-cs.abort:
+			return cs.abortErr
+		case <-cs.ctx.Done():
+			return cs.ctx.Err()
+		case <-cs.reqCancel:
+			return common.ErrRequestCanceled
+		default:
+		}
+		cc.cond.Wait()
+	}
+	return nil
 }
 
 // awaitPeerSettings waits until the peer's initial SETTINGS frame has been
@@ -3267,6 +3325,8 @@ func (rl *clientConnReadLoop) processSettingsNoWrite(f *SettingsFrame) error {
 		cc.seenSettings = true
 		cc.closeSeenSettingsLocked()
 	}
+	// Wake requests waiting on the stream limit (it may have grown).
+	cc.cond.Broadcast()
 
 	return nil
 }

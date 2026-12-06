@@ -135,6 +135,12 @@ type Transport struct {
 	// fail-closed static host mapping installed by Client.SetHosts.
 	rejectProxyWithSetHosts bool
 
+	// HTTP/2 single-connection mode, see SetHTTP2SingleConnPerHost and
+	// SetHTTP2ReconnectInterval. h2Dials is guarded by connsPerHostMu.
+	h2SingleConn        bool
+	h2ReconnectInterval time.Duration
+	h2Dials             map[connectMethodKey]*h2DialState
+
 	transport.Options
 
 	t2 *h2internal.Transport // non-nil if http2 wired up
@@ -507,6 +513,32 @@ func (t *Transport) SetHTTP2NextStreamID(id uint32) *Transport {
 	return t
 }
 
+// SetHTTP2SingleConnPerHost enables or disables the single-connection mode
+// of browser profiles: for HTTP/2, at most one connection per host (per
+// connect method, i.e. proxy and target) is used. Concurrent requests wait
+// for the connection being dialed instead of each dialing their own, and
+// requests above the server's SETTINGS_MAX_CONCURRENT_STREAMS wait for a free
+// stream instead of opening more connections (connection sharding is
+// disabled, as with SetHTTP2StrictMaxConcurrentStreams). When a dial fails
+// or the server only speaks HTTP/1.1, the waiting requests dial themselves.
+// It has no effect when keep-alives are disabled. See also
+// SetHTTP2ReconnectInterval.
+func (t *Transport) SetHTTP2SingleConnPerHost(enable bool) *Transport {
+	t.h2SingleConn = enable
+	t.t2.SingleConnPerHost = enable
+	return t
+}
+
+// SetHTTP2ReconnectInterval sets, in single-connection mode (see
+// SetHTTP2SingleConnPerHost), the minimum interval between two dials of the
+// connection to the same host, e.g. when the server rotates connections
+// with GOAWAY or a connection fails. Requests waiting for a delayed dial
+// still give up when their context ends. Zero (the default) means no delay.
+func (t *Transport) SetHTTP2ReconnectInterval(d time.Duration) *Transport {
+	t.h2ReconnectInterval = d
+	return t
+}
+
 // SetTLSClientConfig set the custom TLSClientConfig, which specifies the TLS configuration to
 // use with tls.Client.
 // If nil, the default configuration is used.
@@ -817,6 +849,8 @@ func (t *Transport) Clone() *Transport {
 		autoDecodeContentType:   t.autoDecodeContentType,
 		forceHttpVersion:        t.forceHttpVersion,
 		rejectProxyWithSetHosts: t.rejectProxyWithSetHosts,
+		h2SingleConn:            t.h2SingleConn,
+		h2ReconnectInterval:     t.h2ReconnectInterval,
 		httpRoundTripWrappers:   t.httpRoundTripWrappers,
 	}
 	if len(tt.httpRoundTripWrappers) > 0 { // clone transport middleware
@@ -833,6 +867,7 @@ func (t *Transport) Clone() *Transport {
 			Options:                    &tt.Options,
 			NoDial:                     true,
 			AllowHTTP:                  t.t2.AllowHTTP,
+			SingleConnPerHost:          t.t2.SingleConnPerHost,
 			MaxHeaderListSize:          t.t2.MaxHeaderListSize,
 			StrictMaxConcurrentStreams: t.t2.StrictMaxConcurrentStreams,
 			ReadIdleTimeout:            t.t2.ReadIdleTimeout,
@@ -1829,6 +1864,12 @@ type wantConn struct {
 	beforeDial func()
 	afterDial  func()
 
+	// h2Leader marks the one dial of a connect method in HTTP/2
+	// single-connection mode, delayed by dialDelay (see
+	// coalesceH2DialLocked). Both are set before the dial starts.
+	h2Leader  bool
+	dialDelay time.Duration
+
 	mu        sync.Mutex      // protects ctx, done and sending of the result
 	ctx       context.Context // context for dial, cleared after delivered or canceled
 	cancelCtx context.CancelFunc
@@ -2089,6 +2130,10 @@ func (t *Transport) queueForDial(w *wantConn) {
 	t.connsPerHostMu.Lock()
 	defer t.connsPerHostMu.Unlock()
 
+	if t.coalesceH2DialLocked(w) {
+		return // w waits for the connection being dialed
+	}
+
 	if t.MaxConnsPerHost <= 0 {
 		t.startDialConnForLocked(w)
 		return
@@ -2140,10 +2185,20 @@ func (t *Transport) dialConnFor(w *wantConn) {
 	ctx := w.getCtxForDial()
 	if ctx == nil {
 		t.decConnsPerHost(w.key)
+		if w.h2Leader {
+			t.h2DialDone(w.key, nil, errH2DialAbandoned)
+		}
 		return
 	}
 
-	pc, err := t.dialConn(ctx, w.cm)
+	var pc *persistConn
+	var err error
+	if w.dialDelay > 0 {
+		err = sleepCtx(ctx, w.dialDelay)
+	}
+	if err == nil {
+		pc, err = t.dialConn(ctx, w.cm)
+	}
 	delivered := w.tryDeliver(pc, err, time.Time{})
 	if err == nil && (!delivered || pc.alt != nil) {
 		// pconn was not passed to w,
@@ -2153,6 +2208,104 @@ func (t *Transport) dialConnFor(w *wantConn) {
 	}
 	if err != nil {
 		t.decConnsPerHost(w.key)
+	}
+	if w.h2Leader {
+		t.h2DialDone(w.key, pc, err)
+	}
+}
+
+// errH2DialAbandoned ends a coalesced dial whose request was served before
+// the dial started.
+var errH2DialAbandoned = errors.New("req: dial abandoned")
+
+// h2DialState tracks the dial of the HTTP/2 connection of one connect method
+// in single-connection mode. Guarded by Transport.connsPerHostMu.
+type h2DialState struct {
+	dialing   bool        // a dial is pending or in progress
+	followers []*wantConn // requests waiting for it instead of dialing
+	lastDial  time.Time   // when the last dial started (or will start)
+	notH2     bool        // the last connection was HTTP/1: don't coalesce
+}
+
+// coalesceH2DialLocked implements HTTP/2 single-connection mode for connect
+// methods that may use HTTP/2: one dial per connect method at a time, the
+// other requests wait for its connection, which is HTTP/2 and therefore
+// shared with them through the idle pool (they are queued in idleConnWait).
+// Consecutive dials are spaced by h2ReconnectInterval. It reports whether w
+// was made to wait. t.connsPerHostMu must be held.
+func (t *Transport) coalesceH2DialLocked(w *wantConn) bool {
+	if !t.h2SingleConn || t.DisableKeepAlives || !t.mayUseH2(w.cm) {
+		return false
+	}
+	st := t.h2Dials[w.key]
+	if st == nil {
+		if t.h2Dials == nil {
+			t.h2Dials = make(map[connectMethodKey]*h2DialState)
+		}
+		st = &h2DialState{}
+		t.h2Dials[w.key] = st
+	}
+	if st.notH2 {
+		return false
+	}
+	if st.dialing {
+		st.followers = append(st.followers, w)
+		return true
+	}
+	st.dialing = true
+	w.h2Leader = true
+	now := time.Now()
+	start := now
+	if d := t.h2ReconnectInterval; d > 0 && !st.lastDial.IsZero() {
+		if next := st.lastDial.Add(d); next.After(now) {
+			start = next
+			w.dialDelay = next.Sub(now)
+		}
+	}
+	st.lastDial = start
+	return false
+}
+
+// h2DialDone ends the coalesced dial of key. The requests that waited for it
+// and were not served (the dial failed, the connection is HTTP/1, or it
+// could not be shared) get a connection from the idle pool, or dial (or
+// follow a new dial) themselves.
+func (t *Transport) h2DialDone(key connectMethodKey, pc *persistConn, err error) {
+	t.connsPerHostMu.Lock()
+	st := t.h2Dials[key]
+	if st == nil {
+		t.connsPerHostMu.Unlock()
+		return
+	}
+	followers := st.followers
+	st.followers = nil
+	st.dialing = false
+	if err == nil {
+		st.notH2 = pc.alt == nil
+	}
+	if d := t.h2ReconnectInterval; d <= 0 {
+		delete(t.h2Dials, key)
+	} else {
+		// Keep the state for pacing until the interval has passed.
+		last := st.lastDial
+		time.AfterFunc(time.Until(last.Add(d)), func() {
+			t.connsPerHostMu.Lock()
+			defer t.connsPerHostMu.Unlock()
+			if t.h2Dials[key] == st && !st.dialing && st.lastDial.Equal(last) {
+				delete(t.h2Dials, key)
+			}
+		})
+	}
+	t.connsPerHostMu.Unlock()
+
+	for _, f := range followers {
+		if !f.waiting() {
+			continue
+		}
+		if t.queueForIdleConn(f) {
+			continue
+		}
+		t.queueForDial(f)
 	}
 }
 

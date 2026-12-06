@@ -1020,6 +1020,21 @@ func (c *Client) SetHTTP2NextStreamID(id uint32) *Client {
 	return c
 }
 
+// SetHTTP2SingleConnPerHost enables or disables the HTTP/2 single-connection
+// mode of browser profiles, see Transport.SetHTTP2SingleConnPerHost.
+func (c *Client) SetHTTP2SingleConnPerHost(enable bool) *Client {
+	c.Transport.SetHTTP2SingleConnPerHost(enable)
+	return c
+}
+
+// SetHTTP2ReconnectInterval sets the minimum interval between two dials of
+// the connection to the same host in HTTP/2 single-connection mode, see
+// Transport.SetHTTP2ReconnectInterval.
+func (c *Client) SetHTTP2ReconnectInterval(d time.Duration) *Client {
+	c.Transport.SetHTTP2ReconnectInterval(d)
+	return c
+}
+
 // SetCommonContentType set the `Content-Type` header for requests fired
 // from the client.
 func (c *Client) SetCommonContentType(ct string) *Client {
