@@ -20,6 +20,7 @@ import (
 	"io"
 	"log"
 	"math"
+	mathrand "math/rand/v2"
 	"mime"
 	"net"
 	"net/http"
@@ -168,7 +169,7 @@ func T() *Transport {
 			TLSClientConfig:       &tls.Config{NextProtos: []string{"http/1.1", "h2"}},
 		},
 	}
-	t.t2 = &h2internal.Transport{Options: &t.Options}
+	t.t2 = &h2internal.Transport{Options: &t.Options, NoDial: true}
 	return t
 }
 
@@ -786,6 +787,8 @@ func (t *Transport) Clone() *Transport {
 	if t.t2 != nil {
 		tt.t2 = &h2internal.Transport{
 			Options:                    &tt.Options,
+			NoDial:                     true,
+			AllowHTTP:                  t.t2.AllowHTTP,
 			MaxHeaderListSize:          t.t2.MaxHeaderListSize,
 			StrictMaxConcurrentStreams: t.t2.StrictMaxConcurrentStreams,
 			ReadIdleTimeout:            t.t2.ReadIdleTimeout,
@@ -931,11 +934,6 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 		return nil, errors.New("http: nil Request.URL")
 	}
 
-	resp, err = t.checkAltSvc(req)
-	if err != nil || resp != nil {
-		return
-	}
-
 	scheme := req.URL.Scheme
 	isHTTP := scheme == "http" || scheme == "https"
 
@@ -957,36 +955,60 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 		req.Header = make(http.Header)
 	}
 
-	if t.forceHttpVersion != "" {
-		switch t.forceHttpVersion {
-		case h3:
-			return t.t3.RoundTrip(req)
-		case h2:
-			return t.t2.RoundTrip(req)
+	// Resolve the proxy of the first attempt before picking a protocol or a
+	// cached connection: HTTP/3 cannot be proxied, and cached HTTP/2
+	// connections are only eligible if they were made through the same
+	// proxy (connections are keyed by connect method).
+	var cm connectMethod
+	var cmErr error
+	if isHTTP {
+		cm, cmErr = t.connectMethodForRequest(&transportRequest{Request: req})
+	}
+	direct := cmErr == nil && cm.proxyURL == nil
+
+	if direct {
+		resp, err = t.checkAltSvc(req)
+		if err != nil || resp != nil {
+			return
 		}
+	}
+
+	if t.forceHttpVersion == h3 {
+		if cmErr != nil {
+			closeBody(req)
+			return nil, cmErr
+		}
+		if !direct {
+			closeBody(req)
+			return nil, errHTTP3WithProxy
+		}
+		return t.t3.RoundTrip(req)
 	}
 
 	origReq := req
 	req = setupRewindBody(req)
 
-	if scheme == "https" && t.forceHttpVersion != h1 {
-		resp, err := t.t2.RoundTripOnlyCachedConn(req)
+	if cmErr == nil && t.mayUseH2(cm) {
+		resp, err := t.t2.RoundTripOnlyCachedConn(req, cm.key().String())
 		if err != h2internal.ErrNoCachedConn && !h2internal.CanRetryError(err) {
+			if err == nil {
+				resp.Request = origReq
+			}
 			return resp, err
 		}
 		req, err = rewindBody(req)
 		if err != nil {
 			return nil, err
 		}
-		if t.t3 != nil {
-			resp, err = t.t3.RoundTripOnlyCachedConn(req)
-			if err != http3.ErrNoCachedConn {
-				return resp, err
-			}
-			req, err = rewindBody(req)
-			if err != nil {
-				return nil, err
-			}
+	}
+	if scheme == "https" && t.forceHttpVersion != h1 && t.t3 != nil && direct {
+		resp, err = t.t3.RoundTripOnlyCachedConn(req)
+		if err != http3.ErrNoCachedConn {
+			return resp, err
+		}
+		req, err = rewindBody(req)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -1031,7 +1053,8 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 		}
 	}()
 
-	for {
+	var h2Retries h2RetryState
+	for attempt := 0; ; attempt++ {
 		select {
 		case <-ctx.Done():
 			closeBody(req)
@@ -1041,10 +1064,13 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 
 		// treq gets modified by roundTrip, so we need to recreate for each retry.
 		treq := &transportRequest{Request: req, trace: trace, ctx: ctx, cancel: cancel}
-		cm, err := t.connectMethodForRequest(treq)
-		if err != nil {
+		if attempt > 0 {
+			// Ask the proxy function again on retries, like net/http does.
+			cm, cmErr = t.connectMethodForRequest(treq)
+		}
+		if cmErr != nil {
 			closeBody(req)
-			return nil, err
+			return nil, cmErr
 		}
 
 		// Get the cached or newly-created connection to either the
@@ -1079,9 +1105,34 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 		}
 
 		// Failed. Clean up and determine whether to retry.
-		if h2internal.IsNoCachedConnError(err) {
-			if t.removeIdleConn(pconn) {
-				t.decConnsPerHost(pconn.cacheKey)
+		if pconn.alt != nil {
+			// HTTP/2. The HTTP/2 transport never dials and never retries on
+			// its own; requests that it reports as safe to retry are sent
+			// again here, on a connection obtained through getConn and
+			// therefore through the proxy.
+			switch {
+			case h2internal.IsNoCachedConnError(err):
+				// The connection went away (GOAWAY, read error, failed
+				// health check, ...) after it was handed to us.
+				if t.removeIdleConn(pconn) {
+					t.decConnsPerHost(pconn.cacheKey)
+				}
+				err = h2Retries.notSent(err)
+			case h2internal.IsConnUnusableError(err):
+				// Nothing was sent: the connection started closing.
+				err = h2Retries.notSent(err)
+			case h2internal.IsGoAwayRefusedError(err):
+				// Refused by GOAWAY: not processed, use a new connection.
+				err = h2Retries.goAway(ctx, err)
+			case h2internal.CanRetryError(err):
+				// Push-back on a live connection (e.g. REFUSED_STREAM).
+				err = h2Retries.backoff(ctx, err)
+			}
+			if err != nil {
+				if b, ok := req.Body.(*readTrackingBody); ok && !b.didClose {
+					closeBody(req)
+				}
+				return nil, err
 			}
 		} else if !pconn.shouldRetryRequest(req, err) {
 			// Issue 16465: return underlying net.Conn.Read error from peek,
@@ -1107,6 +1158,112 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 		if err != nil {
 			return nil, err
 		}
+	}
+}
+
+// usesProxy reports whether req must go through a proxy. A failing proxy
+// function counts as a proxy too: nothing may be dialed directly then.
+func (t *Transport) usesProxy(req *http.Request) bool {
+	if t.Proxy == nil {
+		return false
+	}
+	u, err := t.Proxy(req)
+	return err != nil || u != nil
+}
+
+// errHTTP3WithProxy is returned when HTTP/3 is forced for a request that must
+// go through a proxy: QUIC cannot be tunneled through the supported proxy
+// protocols, and silently bypassing the proxy is not acceptable.
+var errHTTP3WithProxy = errors.New("req: HTTP/3 cannot be used for a request that goes through a proxy")
+
+// mayUseH2 reports whether requests for cm may be sent on HTTP/2 connections.
+func (t *Transport) mayUseH2(cm connectMethod) bool {
+	if t.forceHttpVersion == h1 || cm.onlyH1 {
+		return false
+	}
+	return cm.targetScheme == "https" || cm.h2c
+}
+
+// h2RoundTripper sends requests on the HTTP/2 connections registered for one
+// connect method key (see dialConn). It never dials: when no usable
+// connection is left it returns h2internal.ErrNoCachedConn and roundTrip
+// obtains a new one through getConn.
+type h2RoundTripper struct {
+	t2  *h2internal.Transport
+	key string
+}
+
+func (rt h2RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return rt.t2.RoundTripOnlyCachedConn(req, rt.key)
+}
+
+const (
+	maxH2NotSentRetries = 10
+	maxH2GoAwayRetries  = 10
+	maxH2BackoffRetries = 6
+)
+
+// h2RetryState bounds the retries of one request over HTTP/2. Each method
+// returns nil if the request should be retried, or err to give up.
+type h2RetryState struct {
+	notSentCount int
+	goAwayCount  int
+	backoffCount int
+}
+
+// notSent is for requests that never reached the wire because the connection
+// they were handed went away or started closing. Retried immediately.
+func (s *h2RetryState) notSent(err error) error {
+	if s.notSentCount >= maxH2NotSentRetries {
+		return err
+	}
+	s.notSentCount++
+	return nil
+}
+
+// goAway is for streams refused by a GOAWAY: the server did not process them
+// and wants a new connection, which is the normal way for servers to rotate
+// connections. The first retry is immediate; if the new connection is
+// rotated away too, later retries wait 10ms, 20ms, 40ms, ... (+-50% jitter)
+// so that concurrent requests do not keep racing for the same connection.
+func (s *h2RetryState) goAway(ctx context.Context, err error) error {
+	if s.goAwayCount >= maxH2GoAwayRetries {
+		return err
+	}
+	s.goAwayCount++
+	if s.goAwayCount == 1 {
+		return nil
+	}
+	d := float64(10*time.Millisecond) * float64(uint(1)<<(uint(s.goAwayCount)-2))
+	return sleepCtx(ctx, time.Duration(d*(0.5+mathrand.Float64())))
+}
+
+// backoff is for other retryable stream errors, i.e. push-back from a live
+// server (REFUSED_STREAM, PROTOCOL_ERROR from the peer). The first retry is
+// immediate and later ones back off exponentially (1s, 2s, 4s, ...) with 10%
+// jitter, as the HTTP/2 transport used to do internally.
+func (s *h2RetryState) backoff(ctx context.Context, err error) error {
+	if s.backoffCount >= maxH2BackoffRetries {
+		return err
+	}
+	s.backoffCount++
+	if s.backoffCount == 1 {
+		return nil
+	}
+	backoff := float64(uint(1) << (uint(s.backoffCount) - 2))
+	backoff += backoff * (0.1 * mathrand.Float64())
+	return sleepCtx(ctx, time.Duration(backoff*float64(time.Second)))
+}
+
+// sleepCtx waits for d, or returns the cause of ctx's cancellation.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return context.Cause(ctx)
 	}
 }
 
@@ -1303,6 +1460,9 @@ func (t *Transport) connectMethodForRequest(treq *transportRequest) (cm connectM
 		}
 	}
 	cm.onlyH1 = t.forceHttpVersion == h1 || requestRequiresHTTP1(treq.Request)
+	// HTTP/2 over cleartext with prior knowledge: only when both EnableH2C
+	// and EnableForceHTTP2 are set (as before).
+	cm.h2c = cm.targetScheme == "http" && t.Options.EnableH2C && t.forceHttpVersion == h2 && !cm.onlyH1
 	return cm, err
 }
 
@@ -2101,6 +2261,14 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 		writeErrCh:    make(chan error, 1),
 		writeLoopDone: make(chan struct{}),
 	}
+	// Close whatever connection was established when giving up (several
+	// error paths below would otherwise leak it). Closing twice is harmless.
+	building := pconn
+	defer func() {
+		if err != nil && building.conn != nil {
+			building.conn.Close()
+		}
+	}()
 	trace := httptrace.ContextClientTrace(ctx)
 	wrapErr := func(err error) error {
 		if cm.proxyURL != nil {
@@ -2199,14 +2367,14 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 			conn.Close()
 			return nil, err
 		}
-	case cm.targetScheme == "http":
+	case cm.targetScheme == "http" && !cm.h2c:
 		pconn.isProxy = true
 		if pa := cm.proxyAuth(); pa != "" {
 			pconn.mutateHeaderFunc = func(h http.Header) {
 				h.Set("Proxy-Authorization", pa)
 			}
 		}
-	case cm.targetScheme == "https":
+	case cm.targetScheme == "https" || cm.h2c:
 		conn := pconn.conn
 		var hdr http.Header
 		if t.GetProxyConnectHeader != nil {
@@ -2300,16 +2468,20 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 		}
 	}
 
-	if s := pconn.tlsState; t.forceHttpVersion != h1 && s != nil && s.NegotiatedProtocolIsMutual && s.NegotiatedProtocol != "" {
-		if s.NegotiatedProtocol == h2internal.NextProtoTLS {
-			if used, err := t.t2.AddConn(pconn.conn, cm.targetAddr); err != nil {
-				go pconn.conn.Close()
-				return nil, err
-			} else if !used {
-				go pconn.conn.Close()
-			}
-			return &persistConn{t: t, cacheKey: pconn.cacheKey, alt: t.t2}, nil
+	if cm.h2c {
+		return t.addH2Conn(pconn, cm)
+	}
+	if t.forceHttpVersion == h2 && cm.targetScheme == "https" {
+		s := pconn.tlsState
+		if s == nil || s.NegotiatedProtocol == h2internal.NextProtoTLS {
+			// No TLS state means a custom DialTLS conn that does not
+			// expose it: speak HTTP/2 with prior knowledge, as forced.
+			return t.addH2Conn(pconn, cm)
 		}
+		return nil, newHttp2NotSupportedError(s.NegotiatedProtocol)
+	}
+	if s := pconn.tlsState; t.forceHttpVersion != h1 && s != nil && s.NegotiatedProtocolIsMutual && s.NegotiatedProtocol == h2internal.NextProtoTLS {
+		return t.addH2Conn(pconn, cm)
 	}
 
 	pconn.br = bufio.NewReaderSize(pconn, t.readBufferSize())
@@ -2318,6 +2490,24 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 	go pconn.readLoop()
 	go pconn.writeLoop()
 	return pconn, nil
+}
+
+// addH2Conn hands pconn's connection over to the HTTP/2 transport, registered
+// under cm's key, and returns a persistConn that sends requests on the HTTP/2
+// connections of that key. The key includes the proxy, so connections made
+// through different proxies are never mixed up.
+func (t *Transport) addH2Conn(pconn *persistConn, cm connectMethod) (*persistConn, error) {
+	key := cm.key().String()
+	used, err := t.t2.AddConn(pconn.conn, key)
+	if err != nil {
+		go pconn.conn.Close()
+		return nil, err
+	}
+	if !used {
+		// Another usable connection for this key exists already.
+		go pconn.conn.Close()
+	}
+	return &persistConn{t: t, cacheKey: pconn.cacheKey, alt: h2RoundTripper{t2: t.t2, key: key}}, nil
 }
 
 // persistConnWriter is the io.Writer written to by pc.bw.
@@ -2374,6 +2564,10 @@ type connectMethod struct {
 	// be reused for different targetAddr values.
 	targetAddr string
 	onlyH1     bool // whether to disable HTTP/2 and force HTTP/1
+	// h2c is set for "http" targets spoken to with HTTP/2 prior knowledge
+	// (EnableH2C + EnableForceHTTP2). Through an HTTP proxy such a target is
+	// reached with a CONNECT tunnel, not by forwarding.
+	h2c bool
 }
 
 func (cm *connectMethod) key() connectMethodKey {
@@ -2381,7 +2575,7 @@ func (cm *connectMethod) key() connectMethodKey {
 	targetAddr := cm.targetAddr
 	if cm.proxyURL != nil {
 		proxyStr = cm.proxyURL.String()
-		if (cm.proxyURL.Scheme == "http" || cm.proxyURL.Scheme == "https") && cm.targetScheme == "http" {
+		if (cm.proxyURL.Scheme == "http" || cm.proxyURL.Scheme == "https") && cm.targetScheme == "http" && !cm.h2c {
 			targetAddr = ""
 		}
 	}
@@ -2390,6 +2584,7 @@ func (cm *connectMethod) key() connectMethodKey {
 		scheme: cm.targetScheme,
 		addr:   targetAddr,
 		onlyH1: cm.onlyH1,
+		h2c:    cm.h2c,
 	}
 }
 
@@ -2425,15 +2620,21 @@ func (cm *connectMethod) tlsHost() string {
 type connectMethodKey struct {
 	proxy, scheme, addr string
 	onlyH1              bool
+	h2c                 bool
 }
 
+// String returns the key in a form that is unique per connect method. It is
+// also used as the HTTP/2 connection pool key, so that HTTP/2 connections
+// made through different proxies (or none) are never shared.
 func (k connectMethodKey) String() string {
-	// Only used by tests.
-	var h1 string
+	var flags string
 	if k.onlyH1 {
-		h1 = ",h1"
+		flags = ",h1"
 	}
-	return fmt.Sprintf("%s|%s%s|%s", k.proxy, k.scheme, h1, k.addr)
+	if k.h2c {
+		flags += ",h2c"
+	}
+	return fmt.Sprintf("%s|%s%s|%s", k.proxy, k.scheme, flags, k.addr)
 }
 
 // persistConn wraps a connection, usually a persistent one

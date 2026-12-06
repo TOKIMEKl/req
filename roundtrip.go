@@ -27,7 +27,9 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		return
 	}
 	if resp.ProtoMajor != 3 && t.altSvcJar != nil {
-		if v := resp.Header.Get("alt-svc"); v != "" {
+		if v := resp.Header.Get("alt-svc"); v != "" && !t.usesProxy(req) {
+			// Probing an HTTP/3 alternative dials QUIC directly, which
+			// must not happen for requests that go through a proxy.
 			t.handleAltSvc(req, v)
 		}
 	}

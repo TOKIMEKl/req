@@ -86,6 +86,15 @@ type Transport struct {
 	// If nil, the default is used.
 	ConnPool ClientConnPool
 
+	// NoDial, if true, makes the Transport never dial on its own: requests
+	// are only sent on connections registered with AddConn, and RoundTrip
+	// returns ErrNoCachedConn when there is none. It is set when the
+	// Transport is driven by the req Transport, which dials every connection
+	// itself (through the configured proxy, custom dialers and TLS
+	// handshake) and registers the HTTP/2 ones here. Dialing directly from
+	// here would bypass all of that.
+	NoDial bool
+
 	// AllowHTTP, if true, permits HTTP/2 requests using the insecure,
 	// plain-text "http" scheme. Note that this does not enable h2c support.
 	AllowHTTP bool
@@ -430,14 +439,23 @@ type RoundTripOpt struct {
 	// no cached connection is available, RoundTripOpt
 	// will return ErrNoCachedConn.
 	OnlyCachedConn bool
+
+	// Key, if non-empty, is the connection pool key to use instead of the
+	// request's authority (host:port). The req Transport uses its
+	// connect-method key, which includes the proxy, so that connections
+	// made through different proxies (or none) are never shared.
+	Key string
 }
 
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.RoundTripOpt(req, RoundTripOpt{})
 }
 
-func (t *Transport) RoundTripOnlyCachedConn(req *http.Request) (*http.Response, error) {
-	return t.RoundTripOpt(req, RoundTripOpt{OnlyCachedConn: true})
+// RoundTripOnlyCachedConn sends req on a cached connection registered under
+// key (or under the request's authority if key is empty). It never dials and
+// returns ErrNoCachedConn if no usable connection exists.
+func (t *Transport) RoundTripOnlyCachedConn(req *http.Request, key string) (*http.Response, error) {
+	return t.RoundTripOpt(req, RoundTripOpt{OnlyCachedConn: true, Key: key})
 }
 
 // authorityAddr returns a given authority (a host/IP, or host:port / ip:port)
@@ -475,15 +493,23 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		return nil, errors.New("http2: unsupported scheme")
 	}
 
-	addr := netutil.AuthorityAddr(req.URL.Scheme, req.URL.Host)
+	addr := opt.Key
+	if addr == "" {
+		addr = netutil.AuthorityAddr(req.URL.Scheme, req.URL.Host)
+	}
 	var cc *ClientConn
 	var err error
-	if opt.OnlyCachedConn {
+	if opt.OnlyCachedConn || t.NoDial {
 		cc, err = t.connPool().GetClientConn(req, addr, false)
 		if err != nil {
 			return nil, err
 		}
-		traceGotConn(req, cc, true)
+		// The first request on a freshly registered connection is not a
+		// reuse; report it like the dialing path does.
+		reused := !atomic.CompareAndSwapUint32(&cc.reused, 0, 1)
+		traceGotConn(req, cc, reused)
+		// Retries are left to the caller: it may need to dial a new
+		// connection, which only it can do correctly.
 		return cc.RoundTrip(req)
 	}
 	for retry := 0; ; retry++ {
@@ -572,6 +598,21 @@ func shouldRetryRequest(req *http.Request, err error) (*http.Request, error) {
 	}
 
 	return nil, fmt.Errorf("http2: Transport: cannot retry err [%v] after Request.Body was written; define Request.GetBody to avoid this error", err)
+}
+
+// IsConnUnusableError reports whether err means that the request was not sent
+// at all because the connection could no longer take new requests (it was
+// closing or had received GOAWAY). Retrying on another connection is safe.
+func IsConnUnusableError(err error) bool {
+	return err == errClientConnUnusable
+}
+
+// IsGoAwayRefusedError reports whether err means that the request's stream
+// was refused by the server's GOAWAY (its ID was above the GOAWAY's last
+// stream ID), i.e. the server did not process it and asks for a new
+// connection.
+func IsGoAwayRefusedError(err error) bool {
+	return err == errClientConnGotGoAway
 }
 
 func CanRetryError(err error) bool {
