@@ -42,6 +42,7 @@ import (
 	"github.com/imroc/req/v3/internal/dump"
 	"github.com/imroc/req/v3/internal/header"
 	"github.com/imroc/req/v3/internal/netutil"
+	"github.com/imroc/req/v3/internal/tlsutil"
 	"github.com/imroc/req/v3/internal/transport"
 	reqtls "github.com/imroc/req/v3/pkg/tls"
 )
@@ -689,41 +690,14 @@ func (t *Transport) dialTLSWithContext(ctx context.Context, network, addr string
 			conn.Close()
 			return nil, err
 		}
-		trace := httptrace.ContextClientTrace(ctx)
-		errc := make(chan error, 2)
-		var timer *time.Timer // for canceling TLS handshake
-		if d := t.TLSHandshakeTimeout; d != 0 {
-			timer = time.AfterFunc(d, func() {
-				errc <- tlsHandshakeTimeoutError{}
-			})
-		}
-		go func() {
-			if trace != nil && trace.TLSHandshakeStart != nil {
-				trace.TLSHandshakeStart()
-			}
-			tlsCn, tlsState, err := t.TLSHandshakeContext(ctx, firstTLSHost, conn)
-			if err != nil {
-				if timer != nil {
-					timer.Stop()
-				}
-				if trace != nil && trace.TLSHandshakeDone != nil {
-					trace.TLSHandshakeDone(tls.ConnectionState{}, err)
-				}
-			} else {
-				conn = tlsCn
-				if trace != nil && trace.TLSHandshakeDone != nil {
-					trace.TLSHandshakeDone(*tlsState, nil)
-				}
-			}
-			errc <- err
-		}()
-		if err := <-errc; err != nil {
-			conn.Close()
+		// The hook may return a crypto/tls, uTLS or any other connection
+		// exposing its TLS state; unusable results are errors, not panics.
+		tlsCn, _, err := tlsutil.Handshake(ctx, httptrace.ContextClientTrace(ctx), t.TLSHandshakeTimeout,
+			tlsHandshakeTimeoutError{}, t.TLSHandshakeContext, firstTLSHost, conn)
+		if err != nil {
 			return nil, err
-		} else {
-			tlsCn := conn.(reqtls.Conn)
-			return tlsCn, nil
 		}
+		return tlsCn, nil
 	}
 
 	// Custom DialContext: dial TCP first, then perform TLS handshake so
@@ -1125,7 +1099,8 @@ func (cc *ClientConn) closeConn() {
 // A tls.Conn.Close can hang for a long time if the peer is unresponsive.
 // Try to shut it down more aggressively.
 func (cc *ClientConn) forceCloseConn() {
-	tc, ok := cc.tconn.(*tls.Conn)
+	// crypto/tls, uTLS and tlsutil.Conn all expose the transport connection.
+	tc, ok := cc.tconn.(interface{ NetConn() net.Conn })
 	if !ok {
 		return
 	}

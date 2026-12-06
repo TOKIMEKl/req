@@ -45,10 +45,10 @@ import (
 	"github.com/imroc/req/v3/internal/http3"
 	"github.com/imroc/req/v3/internal/netutil"
 	"github.com/imroc/req/v3/internal/socks"
+	"github.com/imroc/req/v3/internal/tlsutil"
 	"github.com/imroc/req/v3/internal/transport"
 	"github.com/imroc/req/v3/internal/util"
 	"github.com/imroc/req/v3/pkg/altsvc"
-	reqtls "github.com/imroc/req/v3/pkg/tls"
 	htmlcharset "golang.org/x/net/html/charset"
 	"golang.org/x/text/encoding/ianaindex"
 
@@ -2247,39 +2247,20 @@ func newHttp2NotSupportedError(negotiatedProtocol string) error {
 	return errors.New(errMsg)
 }
 
+// customTlsHandshake runs the TLSHandshakeContext hook on pconn.conn. The
+// hook may return any connection that exposes its TLS state (crypto/tls,
+// uTLS, ...) or a nil state for such a connection; unusable results are
+// reported as errors. pconn is only updated here, after the hook returned in
+// time, so a hook that overruns TLSHandshakeTimeout or the request context
+// cannot race with the caller (its late connection is closed).
 func (t *Transport) customTlsHandshake(ctx context.Context, trace *httptrace.ClientTrace, addr string, pconn *persistConn) error {
-	errc := make(chan error, 2)
-	var timer *time.Timer // for canceling TLS handshake
-	if d := t.TLSHandshakeTimeout; d != 0 {
-		timer = time.AfterFunc(d, func() {
-			errc <- tlsHandshakeTimeoutError{}
-		})
-	}
-	go func() {
-		if trace != nil && trace.TLSHandshakeStart != nil {
-			trace.TLSHandshakeStart()
-		}
-		conn, tlsState, err := t.TLSHandshakeContext(ctx, addr, pconn.conn)
-		if err != nil {
-			if timer != nil {
-				timer.Stop()
-			}
-			if trace != nil && trace.TLSHandshakeDone != nil {
-				trace.TLSHandshakeDone(tls.ConnectionState{}, err)
-			}
-		} else {
-			pconn.conn = conn
-			pconn.tlsState = tlsState
-			if trace != nil && trace.TLSHandshakeDone != nil {
-				trace.TLSHandshakeDone(*tlsState, nil)
-			}
-		}
-		errc <- err
-	}()
-	if err := <-errc; err != nil {
-		pconn.conn.Close()
+	conn, state, err := tlsutil.Handshake(ctx, trace, t.TLSHandshakeTimeout, tlsHandshakeTimeoutError{},
+		t.TLSHandshakeContext, addr, pconn.conn)
+	if err != nil {
 		return err
 	}
+	pconn.conn = conn
+	pconn.tlsState = state
 	return nil
 }
 
@@ -2329,24 +2310,25 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 		if err != nil {
 			return nil, wrapErr(err)
 		}
-		if tc, ok := pconn.conn.(reqtls.Conn); ok {
+		if _, isTLS := tlsutil.ConnectionState(pconn.conn); isTLS {
 			// Handshake here, in case DialTLS didn't. TLSNextProto below
-			// depends on it for knowing the connection state.
+			// depends on it for knowing the connection state. Both
+			// crypto/tls and uTLS style connections are understood.
 			if trace != nil && trace.TLSHandshakeStart != nil {
 				trace.TLSHandshakeStart()
 			}
-			if err := tc.HandshakeContext(firstHopCtx); err != nil {
-				go pconn.conn.Close()
+			tc, cs, _, err := tlsutil.HandshakeDialed(firstHopCtx, pconn.conn)
+			if err != nil {
 				if trace != nil && trace.TLSHandshakeDone != nil {
 					trace.TLSHandshakeDone(tls.ConnectionState{}, err)
 				}
 				return nil, err
 			}
-			cs := tc.ConnectionState()
 			if trace != nil && trace.TLSHandshakeDone != nil {
-				trace.TLSHandshakeDone(cs, nil)
+				trace.TLSHandshakeDone(*cs, nil)
 			}
-			pconn.tlsState = &cs
+			pconn.conn = tc
+			pconn.tlsState = cs
 			if cm.proxyURL == nil && pconn.t.forceHttpVersion == h2 && cs.NegotiatedProtocol != h2internal.NextProtoTLS {
 				return nil, newHttp2NotSupportedError(cs.NegotiatedProtocol)
 			}
