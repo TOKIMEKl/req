@@ -631,7 +631,8 @@ func (t *Transport) EnableH2C() *Transport {
 	t.Options.EnableH2C = true
 	t.t2.AllowHTTP = true
 	t.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return net.Dial(network, addr)
+		// Like every dial, bound by the request context (net.Dial is not).
+		return zeroDialer.DialContext(ctx, network, addr)
 	}
 	return t
 }

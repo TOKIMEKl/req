@@ -180,3 +180,33 @@ func TestH2SingleConnChurn(t *testing.T) {
 		t.Fatal("no dial for a request after the churn: a coalesced dial is stuck")
 	}
 }
+
+// EnableH2C installs a cleartext "TLS" dialer; it must honor the request
+// context like every other dial (it used net.Dial, which ignores it).
+func TestEnableH2CDialHonorsContext(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	tr := T().EnableH2C()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	conn, err := tr.DialTLSContext(ctx, "tcp", ln.Addr().String())
+	if err == nil {
+		conn.Close()
+		t.Fatal("dial with a canceled context succeeded")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+}
