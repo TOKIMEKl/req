@@ -1867,8 +1867,11 @@ type wantConn struct {
 	// h2Leader marks the one dial of a connect method in HTTP/2
 	// single-connection mode, delayed by dialDelay (see
 	// coalesceH2DialLocked). Both are set before the dial starts.
-	h2Leader  bool
-	dialDelay time.Duration
+	// dialStarted is set once the dial goroutine was started; it is guarded
+	// by Transport.connsPerHostMu.
+	h2Leader    bool
+	dialDelay   time.Duration
+	dialStarted bool
 
 	mu        sync.Mutex      // protects ctx, done and sending of the result
 	ctx       context.Context // context for dial, cleared after delivered or canceled
@@ -2067,6 +2070,12 @@ func (t *Transport) getConn(treq *transportRequest, cm connectMethod) (pc *persi
 		beforeDial: testHookPrePendingDial,
 		afterDial:  testHookPostPendingDial,
 	}
+	// Runs after the deferred w.cancel below, once w no longer waits.
+	defer func() {
+		if w.h2Leader {
+			t.releaseUnstartedH2Leader(w)
+		}
+	}()
 	defer func() {
 		if err != nil {
 			w.cancel(t, err)
@@ -2162,6 +2171,7 @@ func (t *Transport) queueForDial(w *wantConn) {
 func (t *Transport) startDialConnForLocked(w *wantConn) {
 	t.dialsInProgress.cleanFrontCanceled()
 	t.dialsInProgress.pushBack(w)
+	w.dialStarted = true
 	cancel := w.cancelCtx
 	go func() {
 		t.dialConnFor(w)
@@ -2186,7 +2196,7 @@ func (t *Transport) dialConnFor(w *wantConn) {
 	if ctx == nil {
 		t.decConnsPerHost(w.key)
 		if w.h2Leader {
-			t.h2DialDone(w.key, nil, errH2DialAbandoned)
+			t.h2DialDone(w, nil, errH2DialAbandoned)
 		}
 		return
 	}
@@ -2210,7 +2220,7 @@ func (t *Transport) dialConnFor(w *wantConn) {
 		t.decConnsPerHost(w.key)
 	}
 	if w.h2Leader {
-		t.h2DialDone(w.key, pc, err)
+		t.h2DialDone(w, pc, err)
 	}
 }
 
@@ -2221,7 +2231,7 @@ var errH2DialAbandoned = errors.New("req: dial abandoned")
 // h2DialState tracks the dial of the HTTP/2 connection of one connect method
 // in single-connection mode. Guarded by Transport.connsPerHostMu.
 type h2DialState struct {
-	dialing   bool        // a dial is pending or in progress
+	leader    *wantConn   // the pending or running dial, nil if none
 	followers []*wantConn // requests waiting for it instead of dialing
 	lastDial  time.Time   // when the last dial started (or will start)
 	notH2     bool        // the last connection was HTTP/1: don't coalesce
@@ -2248,11 +2258,11 @@ func (t *Transport) coalesceH2DialLocked(w *wantConn) bool {
 	if st.notH2 {
 		return false
 	}
-	if st.dialing {
+	if st.leader != nil {
 		st.followers = append(st.followers, w)
 		return true
 	}
-	st.dialing = true
+	st.leader = w
 	w.h2Leader = true
 	now := time.Now()
 	start := now
@@ -2266,20 +2276,36 @@ func (t *Transport) coalesceH2DialLocked(w *wantConn) bool {
 	return false
 }
 
-// h2DialDone ends the coalesced dial of key. The requests that waited for it
-// and were not served (the dial failed, the connection is HTTP/1, or it
-// could not be shared) get a connection from the idle pool, or dial (or
-// follow a new dial) themselves.
-func (t *Transport) h2DialDone(key connectMethodKey, pc *persistConn, err error) {
+// releaseUnstartedH2Leader ends the coalesced dial led by w when w's request
+// is done although its dial never started (it was waiting for a
+// MaxConnsPerHost slot and got a connection otherwise, or gave up): that
+// dial will never run, so the requests waiting for it must not keep
+// waiting. w no longer waits, so its dial cannot start anymore.
+func (t *Transport) releaseUnstartedH2Leader(w *wantConn) {
+	t.connsPerHostMu.Lock()
+	started := w.dialStarted
+	t.connsPerHostMu.Unlock()
+	if !started {
+		t.h2DialDone(w, nil, errH2DialAbandoned)
+	}
+}
+
+// h2DialDone ends the coalesced dial led by leader. The requests that waited
+// for it and were not served (the dial failed, the connection is HTTP/1, or
+// it could not be shared) get a connection from the idle pool, or dial (or
+// follow a new dial) themselves. Calls for a dial that already ended are
+// no-ops.
+func (t *Transport) h2DialDone(leader *wantConn, pc *persistConn, err error) {
+	key := leader.key
 	t.connsPerHostMu.Lock()
 	st := t.h2Dials[key]
-	if st == nil {
+	if st == nil || st.leader != leader {
 		t.connsPerHostMu.Unlock()
 		return
 	}
 	followers := st.followers
 	st.followers = nil
-	st.dialing = false
+	st.leader = nil
 	if err == nil {
 		st.notH2 = pc.alt == nil
 	}
@@ -2291,7 +2317,7 @@ func (t *Transport) h2DialDone(key connectMethodKey, pc *persistConn, err error)
 		time.AfterFunc(time.Until(last.Add(d)), func() {
 			t.connsPerHostMu.Lock()
 			defer t.connsPerHostMu.Unlock()
-			if t.h2Dials[key] == st && !st.dialing && st.lastDial.Equal(last) {
+			if t.h2Dials[key] == st && st.leader == nil && st.lastDial.Equal(last) {
 				delete(t.h2Dials, key)
 			}
 		})

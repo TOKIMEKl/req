@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -194,5 +195,59 @@ func TestH2SingleConnHTTP1Server(t *testing.T) {
 	}
 	if d := time.Since(start); d > 700*time.Millisecond {
 		t.Fatalf("8 concurrent requests of 100ms took %v: serialized", d)
+	}
+}
+
+// A dial leader parked for a MaxConnsPerHost slot may leave before its dial
+// starts; the requests that were waiting for its dial must not keep waiting.
+func TestH2SingleConnLeaderLeavesBeforeDialing(t *testing.T) {
+	srv, _ := newTimedH2Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}), 0)
+	tr := T().SetHTTP2SingleConnPerHost(true).SetProxy(nil)
+	tr.TLSClientConfig.InsecureSkipVerify = true
+	tr.MaxConnsPerHost = 1
+	u, _ := url.Parse(srv.URL)
+	key := (&connectMethod{targetScheme: "https", targetAddr: canonicalAddr(u)}).key()
+	// Something else holds the only slot for this host.
+	tr.connsPerHostMu.Lock()
+	tr.connsPerHost = map[connectMethodKey]int{key: 1}
+	tr.connsPerHostMu.Unlock()
+	hc := &http.Client{Transport: tr}
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	defer cancelLeader()
+	go func() {
+		req, _ := http.NewRequestWithContext(leaderCtx, "GET", srv.URL, nil)
+		if resp, err := hc.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	time.Sleep(50 * time.Millisecond) // the leader is parked for the slot
+
+	followerCtx, cancelFollower := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelFollower()
+	followerErr := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(followerCtx, "GET", srv.URL, nil)
+		resp, err := hc.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		followerErr <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // the follower waits for the leader's dial
+
+	cancelLeader() // leaves without ever dialing
+	time.Sleep(50 * time.Millisecond)
+	tr.decConnsPerHost(key) // the slot frees up
+
+	select {
+	case err := <-followerErr:
+		if err != nil {
+			t.Fatalf("follower failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("follower kept waiting for a dial that never started")
 	}
 }
