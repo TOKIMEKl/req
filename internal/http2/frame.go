@@ -580,6 +580,9 @@ func (h2f *Framer) ReadFrame() (Frame, error) {
 		}
 		return hr, err
 	}
+	if fh.Type == FramePushPromise && h2f.ReadMetaHeaders != nil {
+		return h2f.readPushPromise(f.(*PushPromiseFrame))
+	}
 	return f, nil
 }
 
@@ -620,7 +623,9 @@ func (h2f *Framer) checkFrameOrder(f Frame) error {
 	}
 
 	switch fh.Type {
-	case FrameHeaders, FrameContinuation:
+	case FrameHeaders, FrameContinuation, FramePushPromise:
+		// A PUSH_PROMISE header block may continue in CONTINUATION frames
+		// too (END_HEADERS is the same bit for all three frame types).
 		if fh.Flags.Has(FlagHeadersEndHeaders) {
 			h2f.lastHeaderStream = 0
 		} else {
@@ -629,6 +634,45 @@ func (h2f *Framer) checkFrameOrder(f Frame) error {
 	}
 
 	return nil
+}
+
+// readPushPromise consumes the header block of a PUSH_PROMISE frame,
+// including its CONTINUATION frames, with the connection's HPACK decoder so
+// that the decoder's dynamic table stays in sync with the server's encoder.
+// The header fields themselves are discarded: pushed responses are never
+// accepted. It returns a copy of the frame that stays valid after the next
+// ReadFrame call.
+func (h2f *Framer) readPushPromise(pp *PushPromiseFrame) (*PushPromiseFrame, error) {
+	out := &PushPromiseFrame{FrameHeader: pp.FrameHeader, PromiseID: pp.PromiseID}
+	hdec := h2f.ReadMetaHeaders
+	hdec.SetEmitEnabled(false) // decode, update the table, emit nothing
+	defer hdec.SetEmitEnabled(true)
+	hdec.SetMaxStringLength(h2f.maxHeaderStringLen())
+	limit := 2 * int64(h2f.maxHeaderListSize())
+	var total int64
+	var hc headersOrContinuation = pp
+	for {
+		frag := hc.HeaderBlockFragment()
+		total += int64(len(frag))
+		if total > limit {
+			return nil, ConnectionError(ErrCodeProtocol)
+		}
+		if _, err := hdec.Write(frag); err != nil {
+			return nil, ConnectionError(ErrCodeCompression)
+		}
+		if hc.HeadersEnded() {
+			break
+		}
+		f, err := h2f.ReadFrame()
+		if err != nil {
+			return nil, err
+		}
+		hc = f.(*ContinuationFrame) // guaranteed by checkFrameOrder
+	}
+	if err := hdec.Close(); err != nil {
+		return nil, ConnectionError(ErrCodeCompression)
+	}
+	return out, nil
 }
 
 // A DataFrame conveys arbitrary, variable-length sequences of octets

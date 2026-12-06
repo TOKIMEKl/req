@@ -270,6 +270,11 @@ type ClientConn struct {
 	// initialStreamRecvWindow is the stream receive window we announced in
 	// our SETTINGS (immutable after the connection is created).
 	initialStreamRecvWindow int32
+	// pushEnabled reports whether our SETTINGS allowed server push
+	// (immutable). lastPushPromiseID is the highest promised stream ID
+	// (guarded by mu); all pushes are refused.
+	pushEnabled       bool
+	lastPushPromiseID uint32
 
 	// reqHeaderMu is a 1-element semaphore channel controlling access to sending new requests.
 	// Write to reqHeaderMu to lock it, read from it to unlock.
@@ -821,11 +826,19 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool) (*ClientConn, erro
 	// SETTINGS_MAX_FRAME_SIZE in particular limits the frames we read, while
 	// the frames we send are limited by the peer's value (cc.maxFrameSize,
 	// 16384 until the peer announces otherwise).
+	//
+	// The announced SETTINGS_MAX_HEADER_LIST_SIZE limits this connection
+	// only; it used to be written to the shared t.MaxHeaderListSize, a data
+	// race between connections being created concurrently.
 	var headerTableSize uint32 = initialHeaderTableSize
+	maxHeaderListSize := t.maxHeaderListSize()
 	for _, setting := range t.Settings {
 		switch setting.ID {
 		case http2.SettingMaxHeaderListSize:
-			t.MaxHeaderListSize = setting.Val
+			maxHeaderListSize = setting.Val
+			if maxHeaderListSize == 0xffffffff {
+				maxHeaderListSize = 0 // no limit, as for t.MaxHeaderListSize
+			}
 		case http2.SettingHeaderTableSize:
 			headerTableSize = setting.Val
 		}
@@ -847,7 +860,7 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool) (*ClientConn, erro
 		cc.fr.countError = t.CountError
 	}
 	cc.fr.ReadMetaHeaders = hpack.NewDecoder(headerTableSize, nil)
-	cc.fr.MaxHeaderListSize = t.maxHeaderListSize()
+	cc.fr.MaxHeaderListSize = maxHeaderListSize
 
 	// TODO: SetMaxDynamicTableSize, SetMaxDynamicTableSizeLimit on
 	// henc in response to SETTINGS frames?
@@ -878,12 +891,15 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool) (*ClientConn, erro
 	// announced would kill the connection with FLOW_CONTROL_ERROR when the
 	// reader is slower than the server.
 	cc.initialStreamRecvWindow = initialWindowSize
+	cc.pushEnabled = true // SETTINGS_ENABLE_PUSH defaults to 1
 	for _, s := range initialSettings {
 		switch s.ID {
 		case http2.SettingInitialWindowSize:
 			cc.initialStreamRecvWindow = int32(min(s.Val, math.MaxInt32))
 		case http2.SettingMaxFrameSize:
 			cc.fr.SetMaxReadFrameSize(s.Val)
+		case http2.SettingEnablePush:
+			cc.pushEnabled = s.Val != 0
 		}
 	}
 
@@ -2972,8 +2988,16 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 	if cs == nil {
 		cc.mu.Lock()
 		neverSent := cc.nextStreamID
+		lastPush := cc.lastPushPromiseID
 		cc.mu.Unlock()
-		if f.StreamID >= neverSent {
+		if f.StreamID%2 == 0 {
+			// Server-initiated stream: only a pushed stream we refused
+			// may still carry DATA that was in flight.
+			if f.StreamID > lastPush {
+				cc.logf("http2: Transport received DATA on a stream that was never promised; closing connection")
+				return ConnectionError(ErrCodeProtocol)
+			}
+		} else if f.StreamID >= neverSent {
 			// We never asked for this.
 			cc.logf("http2: Transport received unsolicited DATA frame; closing connection")
 			return ConnectionError(ErrCodeProtocol)
@@ -3366,14 +3390,35 @@ func (rl *clientConnReadLoop) processPing(f *PingFrame) error {
 }
 
 func (rl *clientConnReadLoop) processPushPromise(f *PushPromiseFrame) error {
-	// We told the peer we don't want them.
-	// Spec says:
-	// "PUSH_PROMISE MUST NOT be sent if the SETTINGS_ENABLE_PUSH
-	// setting of the peer endpoint is set to 0. An endpoint that
-	// has set this setting and has received acknowledgement MUST
-	// treat the receipt of a PUSH_PROMISE frame as a connection
-	// error (Section 5.4.1) of type PROTOCOL_ERROR."
-	return ConnectionError(ErrCodeProtocol)
+	cc := rl.cc
+	if !cc.pushEnabled {
+		// We told the peer we don't want them.
+		// Spec says:
+		// "PUSH_PROMISE MUST NOT be sent if the SETTINGS_ENABLE_PUSH
+		// setting of the peer endpoint is set to 0. An endpoint that
+		// has set this setting and has received acknowledgement MUST
+		// treat the receipt of a PUSH_PROMISE frame as a connection
+		// error (Section 5.4.1) of type PROTOCOL_ERROR."
+		return ConnectionError(ErrCodeProtocol)
+	}
+	// Our SETTINGS allowed push (SETTINGS_ENABLE_PUSH was not set to 0,
+	// as with many browser profiles), so a PUSH_PROMISE is legal, but
+	// pushed responses are never used: refuse the promised stream (RFC 9113,
+	// 8.4.2) instead of tearing down the connection and every request on
+	// it. The header block was already decoded by the Framer, keeping the
+	// HPACK state in sync, and frames on the promised stream are ignored.
+	cc.mu.Lock()
+	valid := f.PromiseID != 0 && f.PromiseID%2 == 0 && f.PromiseID > cc.lastPushPromiseID &&
+		f.StreamID%2 == 1 && f.StreamID < cc.nextStreamID
+	if valid {
+		cc.lastPushPromiseID = f.PromiseID
+	}
+	cc.mu.Unlock()
+	if !valid {
+		return ConnectionError(ErrCodeProtocol)
+	}
+	cc.writeStreamReset(f.PromiseID, ErrCodeCancel, nil)
+	return nil
 }
 
 func (cc *ClientConn) writeStreamReset(streamID uint32, code ErrCode, err error) {

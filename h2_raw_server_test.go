@@ -46,15 +46,19 @@ type rawH2Server struct {
 	OnRequest func(c *rawH2Conn, streamID uint32, n int)
 	// AfterResponse, if set, is called after a response was written.
 	AfterResponse func(c *rawH2Conn, streamID uint32, n int)
+	// ExtraResponseHeaders are added to every response (name, value, ...).
+	ExtraResponseHeaders []string
 
-	mu         sync.Mutex
-	violations []string
-	requests   int
-	received   []int // body sizes of completed requests
-	conns      int
-	open       map[net.Conn]bool
-	closed     bool
-	wg         sync.WaitGroup
+	mu          sync.Mutex
+	violations  []string
+	pushes      int // PUSH_PROMISE frames sent
+	pushesReset int // promised streams the client reset
+	requests    int
+	received    []int // body sizes of completed requests
+	conns       int
+	open        map[net.Conn]bool
+	closed      bool
+	wg          sync.WaitGroup
 }
 
 func newRawH2Server(t *testing.T) *rawH2Server {
@@ -159,6 +163,7 @@ type rawStream struct {
 // from the connection's single goroutine.
 type rawH2Conn struct {
 	s    *rawH2Server
+	nc   net.Conn
 	fr   *xhttp2.Framer
 	henc *hpack.Encoder
 	hbuf bytes.Buffer
@@ -169,6 +174,59 @@ type rawH2Conn struct {
 	ackPending   bool
 	nextPushID   uint32
 	clientPushOK bool
+
+	served       int    // responses written on this connection
+	goingAway    bool   // GOAWAY sent
+	goAwayLastID uint32 // streams above it are ignored after GOAWAY
+}
+
+// push promises a resource on the request stream assocID and sends the
+// pushed response right away.
+func (c *rawH2Conn) push(assocID uint32, path, body string) {
+	id := c.nextPushID
+	c.nextPushID += 2
+	c.fr.WritePushPromise(xhttp2.PushPromiseParam{
+		StreamID:      assocID,
+		PromiseID:     id,
+		BlockFragment: c.encodeHeaders(":method", "GET", ":scheme", "https", ":authority", "localhost", ":path", path),
+		EndHeaders:    true,
+	})
+	c.fr.WriteHeaders(xhttp2.HeadersFrameParam{
+		StreamID:      id,
+		BlockFragment: c.encodeHeaders(":status", "200", "content-length", strconv.Itoa(len(body))),
+		EndHeaders:    true,
+	})
+	c.fr.WriteData(id, true, []byte(body))
+	c.s.mu.Lock()
+	c.s.pushes++
+	c.s.mu.Unlock()
+}
+
+// pushSplit is like push, but the promise's header block (which includes
+// the extra header fields) is split into a PUSH_PROMISE and a CONTINUATION.
+func (c *rawH2Conn) pushSplit(assocID uint32, path string, extra ...string) {
+	id := c.nextPushID
+	c.nextPushID += 2
+	fields := append([]string{":method", "GET", ":scheme", "https", ":authority", "localhost", ":path", path}, extra...)
+	block := c.encodeHeaders(fields...)
+	half := len(block) / 2
+	c.fr.WritePushPromise(xhttp2.PushPromiseParam{StreamID: assocID, PromiseID: id, BlockFragment: block[:half]})
+	c.fr.WriteContinuation(assocID, true, block[half:])
+	c.s.mu.Lock()
+	c.s.pushes++
+	c.s.mu.Unlock()
+}
+
+// goAway sends GOAWAY with lastID and closes the connection after linger.
+func (c *rawH2Conn) goAway(lastID uint32, linger time.Duration) {
+	if c.goingAway {
+		return
+	}
+	c.goingAway = true
+	c.goAwayLastID = lastID
+	c.fr.WriteGoAway(lastID, xhttp2.ErrCodeNo, nil)
+	nc := c.nc
+	time.AfterFunc(linger, func() { nc.Close() })
 }
 
 func (c *rawH2Conn) encodeHeaders(fields ...string) []byte {
@@ -181,12 +239,16 @@ func (c *rawH2Conn) encodeHeaders(fields ...string) []byte {
 
 func (s *rawH2Server) serveConn(nc net.Conn) {
 	preface := make([]byte, len(xhttp2.ClientPreface))
-	if _, err := io.ReadFull(nc, preface); err != nil || string(preface) != xhttp2.ClientPreface {
-		s.violatef("bad client preface: %q %v", preface, err)
+	if _, err := io.ReadFull(nc, preface); err != nil {
+		return // closed before speaking HTTP/2 (e.g. a surplus dial)
+	}
+	if string(preface) != xhttp2.ClientPreface {
+		s.violatef("bad client preface: %q", preface)
 		return
 	}
 	c := &rawH2Conn{
 		s:            s,
+		nc:           nc,
 		fr:           xhttp2.NewFramer(nc, nc),
 		streams:      make(map[uint32]*rawStream),
 		initialWin:   65535,
@@ -246,6 +308,9 @@ func (s *rawH2Server) serveConn(nc net.Conn) {
 				s.violatef("client opened even stream %d", f.StreamID)
 				return
 			}
+			if c.goingAway && f.StreamID > c.goAwayLastID {
+				continue // refused by our GOAWAY; the client retries it
+			}
 			st := c.streams[f.StreamID]
 			if st == nil {
 				st = &rawStream{window: c.initialWin}
@@ -288,6 +353,11 @@ func (s *rawH2Server) serveConn(nc net.Conn) {
 				c.fr.WritePing(true, f.Data)
 			}
 		case *xhttp2.RSTStreamFrame:
+			if f.StreamID%2 == 0 {
+				s.mu.Lock()
+				s.pushesReset++
+				s.mu.Unlock()
+			}
 			delete(c.streams, f.StreamID)
 		case *xhttp2.WindowUpdateFrame:
 			// Responses are small; outbound windows are not tracked.
@@ -309,11 +379,12 @@ func (c *rawH2Conn) respond(id uint32, st *rawStream) {
 	body := []byte(strconv.Itoa(st.body))
 	c.fr.WriteHeaders(xhttp2.HeadersFrameParam{
 		StreamID:      id,
-		BlockFragment: c.encodeHeaders(":status", "200", "content-type", "text/plain", "content-length", strconv.Itoa(len(body))),
+		BlockFragment: c.encodeHeaders(append([]string{":status", "200", "content-type", "text/plain", "content-length", strconv.Itoa(len(body))}, s.ExtraResponseHeaders...)...),
 		EndHeaders:    true,
 	})
 	c.fr.WriteData(id, true, body)
 	delete(c.streams, id)
+	c.served++
 	if s.AfterResponse != nil {
 		s.AfterResponse(c, id, st.body)
 	}
