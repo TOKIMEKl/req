@@ -260,6 +260,16 @@ type ClientConn struct {
 	maxConcurrentStreams  uint32
 	peerMaxHeaderListSize uint64
 	initialWindowSize     uint32
+	// settingsEpoch is incremented whenever the peer changes
+	// SETTINGS_INITIAL_WINDOW_SIZE (see writeRequestBody).
+	settingsEpoch uint32
+	// seenSettingsChan is closed once the peer's first SETTINGS frame has
+	// been processed, or when the connection's read loop exits.
+	seenSettingsChan chan struct{}
+
+	// initialStreamRecvWindow is the stream receive window we announced in
+	// our SETTINGS (immutable after the connection is created).
+	initialStreamRecvWindow int32
 
 	// reqHeaderMu is a 1-element semaphore channel controlling access to sending new requests.
 	// Write to reqHeaderMu to lock it, read from it to unlock.
@@ -799,6 +809,7 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool) (*ClientConn, erro
 		wantSettingsAck:       true,
 		pings:                 make(map[[8]byte]chan struct{}),
 		reqHeaderMu:           make(chan struct{}, 1),
+		seenSettingsChan:      make(chan struct{}),
 	}
 	if VerboseLogs {
 		t.vlogf("http2: Transport creating client conn %p to %v", cc, c.RemoteAddr())
@@ -806,11 +817,13 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool) (*ClientConn, erro
 
 	cc.cond = sync.NewCond(&cc.mu)
 
+	// Our own SETTINGS describe what we accept, never what the peer accepts:
+	// SETTINGS_MAX_FRAME_SIZE in particular limits the frames we read, while
+	// the frames we send are limited by the peer's value (cc.maxFrameSize,
+	// 16384 until the peer announces otherwise).
 	var headerTableSize uint32 = initialHeaderTableSize
 	for _, setting := range t.Settings {
 		switch setting.ID {
-		case http2.SettingMaxFrameSize:
-			cc.maxFrameSize = setting.Val
 		case http2.SettingMaxHeaderListSize:
 			t.MaxHeaderListSize = setting.Val
 		case http2.SettingHeaderTableSize:
@@ -858,11 +871,32 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool) (*ClientConn, erro
 		}
 	}
 
+	// Enforce exactly what we announce: the stream receive window accounted
+	// for is the announced SETTINGS_INITIAL_WINDOW_SIZE (the spec default of
+	// 65535 when it is not announced), and frames larger than an announced
+	// SETTINGS_MAX_FRAME_SIZE are refused. Accounting a smaller window than
+	// announced would kill the connection with FLOW_CONTROL_ERROR when the
+	// reader is slower than the server.
+	cc.initialStreamRecvWindow = initialWindowSize
+	for _, s := range initialSettings {
+		switch s.ID {
+		case http2.SettingInitialWindowSize:
+			cc.initialStreamRecvWindow = int32(min(s.Val, math.MaxInt32))
+		case http2.SettingMaxFrameSize:
+			cc.fr.SetMaxReadFrameSize(s.Val)
+		}
+	}
+
 	cc.bw.Write(clientPreface)
 	cc.fr.WriteSettings(initialSettings...)
 	connFlow := cc.t.ConnectionFlow
 	if connFlow < 1 {
 		connFlow = transportDefaultConnFlow
+	}
+	// A flow-control window may not exceed 2^31-1 (RFC 9113, 6.9.1); keep
+	// the increment we send and the window we account for in that range.
+	if connFlow > math.MaxInt32-initialWindowSize {
+		connFlow = math.MaxInt32 - initialWindowSize
 	}
 	cc.fr.WriteWindowUpdate(0, connFlow)
 
@@ -1535,6 +1569,10 @@ func (cs *clientStream) writeRequest(req *http.Request, streamf func(*clientStre
 				return err
 			}
 		}
+		if err = cs.awaitPeerSettings(); err != nil {
+			traceWroteRequest(cs.trace, err)
+			return err
+		}
 		if err = cs.writeRequestBody(req, bodyDumps); err != nil {
 			if err != errStopReqBodyWrite {
 				traceWroteRequest(cs.trace, err)
@@ -1692,6 +1730,51 @@ func (cs *clientStream) cleanupWriteRequest(err error) {
 	}
 
 	close(cs.donec)
+}
+
+// awaitPeerSettings waits until the peer's initial SETTINGS frame has been
+// processed before any request body is sent. Until then only the default
+// stream window of 65535 bytes is known, while the server may already
+// enforce a smaller SETTINGS_INITIAL_WINDOW_SIZE (net/http's server does,
+// from the first DATA frame): sending body data earlier can overrun the
+// window and get the stream reset with FLOW_CONTROL_ERROR. Servers send
+// SETTINGS first, as part of their connection preface, so this costs at
+// most part of a round trip, once per connection. It also returns if the
+// connection fails or the request is canceled.
+func (cs *clientStream) awaitPeerSettings() error {
+	cc := cs.cc
+	if cc.seenSettingsChan == nil {
+		return nil
+	}
+	select {
+	case <-cc.seenSettingsChan:
+		return nil
+	case <-cs.abort:
+		return cs.abortErr
+	case <-cs.ctx.Done():
+		return cs.ctx.Err()
+	case <-cs.reqCancel:
+		return common.ErrRequestCanceled
+	}
+}
+
+// keepFlowTokens reports whether n flow-control tokens taken under settings
+// epoch may still be spent. cc.wmu must be held, which keeps SETTINGS
+// processing (and its ACK) out until the data is written. If the peer
+// changed SETTINGS_INITIAL_WINDOW_SIZE after the tokens were taken, they are
+// given back so that data not yet written honors the new window: the peer
+// counts the new window from our ACK, which is already on the wire.
+func (cs *clientStream) keepFlowTokens(n int32, epoch uint32) bool {
+	cc := cs.cc
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if cc.settingsEpoch == epoch {
+		return true
+	}
+	cs.flow.add(n)
+	cc.flow.add(n)
+	cc.cond.Broadcast()
+	return false
 }
 
 // awaitOpenSlotForStreamLocked waits until len(streams) < maxConcurrentStreams.
@@ -1888,11 +1971,16 @@ func (cs *clientStream) writeRequestBody(req *http.Request, dumps []*dump.Dumper
 		remain := buf[:n]
 		for len(remain) > 0 && err == nil {
 			var allowed int32
-			allowed, err = cs.awaitFlowControl(len(remain))
+			var epoch uint32
+			allowed, epoch, err = cs.awaitFlowControl(len(remain))
 			if err != nil {
 				return err
 			}
 			cc.wmu.Lock()
+			if !cs.keepFlowTokens(allowed, epoch) {
+				cc.wmu.Unlock()
+				continue
+			}
 			data := remain[:allowed]
 			remain = remain[allowed:]
 			sentEnd = sawEOF && len(remain) == 0 && !hasTrailers
@@ -1957,27 +2045,28 @@ func (cs *clientStream) writeRequestBody(req *http.Request, dumps []*dump.Dumper
 
 // awaitFlowControl waits for [1, min(maxBytes, cc.cs.maxFrameSize)] flow
 // control tokens from the server.
-// It returns either the non-zero number of tokens taken or an error
-// if the stream is dead.
-func (cs *clientStream) awaitFlowControl(maxBytes int) (taken int32, err error) {
+// It returns either the non-zero number of tokens taken, with the settings
+// epoch they were taken under (see keepFlowTokens), or an error if the
+// stream is dead.
+func (cs *clientStream) awaitFlowControl(maxBytes int) (taken int32, epoch uint32, err error) {
 	cc := cs.cc
 	ctx := cs.ctx
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	for {
 		if cc.closed {
-			return 0, errClientConnClosed
+			return 0, 0, errClientConnClosed
 		}
 		if cs.reqBodyClosed != nil {
-			return 0, errStopReqBodyWrite
+			return 0, 0, errStopReqBodyWrite
 		}
 		select {
 		case <-cs.abort:
-			return 0, cs.abortErr
+			return 0, 0, cs.abortErr
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return 0, 0, ctx.Err()
 		case <-cs.reqCancel:
-			return 0, common.ErrRequestCanceled
+			return 0, 0, common.ErrRequestCanceled
 		default:
 		}
 		if a := cs.flow.available(); a > 0 {
@@ -1989,7 +2078,7 @@ func (cs *clientStream) awaitFlowControl(maxBytes int) (taken int32, err error) 
 				take = int32(cc.maxFrameSize)
 			}
 			cs.flow.take(take)
-			return take, nil
+			return take, cc.settingsEpoch, nil
 		}
 		cc.cond.Wait()
 	}
@@ -2328,7 +2417,7 @@ type resAndError struct {
 func (cc *ClientConn) addStreamLocked(cs *clientStream) {
 	cs.flow.add(int32(cc.initialWindowSize))
 	cs.flow.setConnFlow(&cc.flow)
-	cs.inflow.init(transportDefaultStreamFlow)
+	cs.inflow.init(cc.initialStreamRecvWindow)
 	cs.ID = cc.nextStreamID
 	cc.nextStreamID += 2
 	cc.streams[cs.ID] = cs
@@ -2439,6 +2528,7 @@ func (rl *clientConnReadLoop) cleanup() {
 			cs.abortStreamLocked(err)
 		}
 	}
+	cc.closeSeenSettingsLocked()
 	cc.cond.Broadcast()
 	cc.mu.Unlock()
 }
@@ -3080,7 +3170,20 @@ func (rl *clientConnReadLoop) processSettingsNoWrite(f *SettingsFrame) error {
 	err := f.ForeachSetting(func(s http2.Setting) error {
 		switch s.ID {
 		case http2.SettingMaxFrameSize:
+			// Out-of-range values are a protocol error (RFC 9113, 6.5.2);
+			// accepting e.g. 0 would make every write loop forever.
+			if s.Val < minMaxFrameSize || s.Val > maxFrameSize {
+				return ConnectionError(ErrCodeProtocol)
+			}
 			cc.maxFrameSize = s.Val
+		case http2.SettingEnablePush:
+			if s.Val > 1 {
+				return ConnectionError(ErrCodeProtocol)
+			}
+		case http2.SettingHeaderTableSize:
+			// The peer bounds the dynamic table our HPACK encoder may use
+			// (we hold wmu, which guards the encoder).
+			cc.henc.SetMaxDynamicTableSize(s.Val)
 		case http2.SettingMaxConcurrentStreams:
 			cc.maxConcurrentStreams = s.Val
 			seenMaxConcurrentStreams = true
@@ -3101,6 +3204,9 @@ func (rl *clientConnReadLoop) processSettingsNoWrite(f *SettingsFrame) error {
 			delta := int32(s.Val) - int32(cc.initialWindowSize)
 			for _, cs := range cc.streams {
 				cs.flow.add(delta)
+			}
+			if delta != 0 {
+				cc.settingsEpoch++
 			}
 			cc.cond.Broadcast()
 
@@ -3124,9 +3230,23 @@ func (rl *clientConnReadLoop) processSettingsNoWrite(f *SettingsFrame) error {
 			cc.maxConcurrentStreams = defaultMaxConcurrentStreams
 		}
 		cc.seenSettings = true
+		cc.closeSeenSettingsLocked()
 	}
 
 	return nil
+}
+
+// closeSeenSettingsLocked unblocks requests waiting for the peer's initial
+// SETTINGS. cc.mu must be held.
+func (cc *ClientConn) closeSeenSettingsLocked() {
+	if cc.seenSettingsChan == nil {
+		return
+	}
+	select {
+	case <-cc.seenSettingsChan:
+	default:
+		close(cc.seenSettingsChan)
+	}
 }
 
 func (rl *clientConnReadLoop) processWindowUpdate(f *WindowUpdateFrame) error {
