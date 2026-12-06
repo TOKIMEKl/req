@@ -639,6 +639,12 @@ func SetTLSHandshakeTimeout(timeout time.Duration) *Client {
 	return defaultClient.SetTLSHandshakeTimeout(timeout)
 }
 
+// SetProxyConnectTimeout is a global wrapper methods which delegated
+// to the default client's Client.SetProxyConnectTimeout.
+func SetProxyConnectTimeout(timeout time.Duration) *Client {
+	return defaultClient.SetProxyConnectTimeout(timeout)
+}
+
 // EnableForceHTTP1 is a global wrapper methods which delegated
 // to the default client's Client.EnableForceHTTP1.
 func EnableForceHTTP1() *Client {

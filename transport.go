@@ -302,6 +302,28 @@ func (t *Transport) SetTLSHandshakeTimeout(timeout time.Duration) *Transport {
 	return t
 }
 
+// defaultProxyConnectTimeout is the proxy phase deadline used when
+// ProxyConnectTimeout is not set (the CONNECT timeout net/http uses).
+const defaultProxyConnectTimeout = time.Minute
+
+// SetProxyConnectTimeout sets the maximum amount of time for the proxy phase
+// of a dial: connecting to the proxy, the TLS handshake with an HTTPS proxy
+// and the HTTP CONNECT or SOCKS handshake. It applies even when the client
+// has no timeout (SetTimeout(0)) and independently of the request's
+// deadline; canceling the request still aborts the proxy phase at once.
+// Zero or negative restores the default (1 minute).
+func (t *Transport) SetProxyConnectTimeout(timeout time.Duration) *Transport {
+	t.ProxyConnectTimeout = timeout
+	return t
+}
+
+func (t *Transport) proxyConnectTimeout() time.Duration {
+	if t.ProxyConnectTimeout > 0 {
+		return t.ProxyConnectTimeout
+	}
+	return defaultProxyConnectTimeout
+}
+
 // SetResponseHeaderTimeout set the ResponseHeaderTimeout, if non-zero, specifies
 // the amount of time to wait for a server's response headers after fully writing
 // the request (including its body, if any). This time does not include the time
@@ -1964,12 +1986,14 @@ func (t *Transport) getConn(treq *transportRequest, cm connectMethod) (pc *persi
 		trace.GetConn(cm.addr())
 	}
 
-	// Detach from the request context's cancellation signal.
-	// The dial should proceed even if the request is canceled,
-	// because a future request may be able to make use of the connection.
-	//
-	// We retain the request context's values.
-	dialCtx, dialCancel := context.WithCancel(context.WithoutCancel(ctx))
+	// The dial runs on behalf of this request and follows its context: when
+	// the request is canceled or times out, the dial (DNS, TCP connect, proxy
+	// handshake, TLS handshake) is aborted as well, instead of carrying on in
+	// the background holding a connection. If the request gets another
+	// connection first (an idle one), the dial keeps going and its
+	// connection is added to the idle pool, bounded by the request's context
+	// and the dial timeouts.
+	dialCtx, dialCancel := context.WithCancel(ctx)
 
 	w := &wantConn{
 		cm:         cm,
@@ -1983,6 +2007,9 @@ func (t *Transport) getConn(treq *transportRequest, cm connectMethod) (pc *persi
 	defer func() {
 		if err != nil {
 			w.cancel(t, err)
+			// Nobody waits for this dial anymore (also covers
+			// Request.Cancel and CancelRequest, which only cancel treq.ctx).
+			dialCancel()
 		}
 	}()
 
@@ -2068,8 +2095,15 @@ func (t *Transport) queueForDial(w *wantConn) {
 func (t *Transport) startDialConnForLocked(w *wantConn) {
 	t.dialsInProgress.cleanFrontCanceled()
 	t.dialsInProgress.pushBack(w)
+	cancel := w.cancelCtx
 	go func() {
 		t.dialConnFor(w)
+		// The dial context derives from the request context; release it
+		// now that the dial is over (an established connection does not
+		// depend on it).
+		if cancel != nil {
+			cancel()
+		}
 		t.connsPerHostMu.Lock()
 		defer t.connsPerHostMu.Unlock()
 		w.cancelCtx = nil
@@ -2277,9 +2311,21 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 		}
 		return err
 	}
+	// firstHopCtx bounds the work up to a usable first hop. For proxied
+	// requests that is the whole proxy phase: dialing the proxy, the TLS
+	// handshake with an HTTPS proxy and the CONNECT or SOCKS handshake. It
+	// has its own deadline (ProxyConnectTimeout), so that a proxy that
+	// accepts the connection but never answers cannot hold the dial even
+	// when the request has no deadline, and it is canceled with the request.
+	firstHopCtx := ctx
+	if cm.proxyURL != nil {
+		var cancel context.CancelFunc
+		firstHopCtx, cancel = testHookProxyConnectTimeout(ctx, t.proxyConnectTimeout())
+		defer cancel()
+	}
 	if cm.scheme() == "https" && t.hasCustomTLSDialer() {
 		var err error
-		pconn.conn, err = t.customDialTLS(ctx, "tcp", cm.addr())
+		pconn.conn, err = t.customDialTLS(firstHopCtx, "tcp", cm.addr())
 		if err != nil {
 			return nil, wrapErr(err)
 		}
@@ -2289,7 +2335,7 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 			if trace != nil && trace.TLSHandshakeStart != nil {
 				trace.TLSHandshakeStart()
 			}
-			if err := tc.HandshakeContext(ctx); err != nil {
+			if err := tc.HandshakeContext(firstHopCtx); err != nil {
 				go pconn.conn.Close()
 				if trace != nil && trace.TLSHandshakeDone != nil {
 					trace.TLSHandshakeDone(tls.ConnectionState{}, err)
@@ -2306,7 +2352,7 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 			}
 		}
 	} else {
-		conn, err := t.dial(ctx, "tcp", cm.addr())
+		conn, err := t.dial(firstHopCtx, "tcp", cm.addr())
 		if err != nil {
 			return nil, wrapErr(err)
 		}
@@ -2322,7 +2368,7 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 					return nil, err
 				}
 			} else {
-				if err = pconn.addTLS(ctx, firstTLSHost, trace, cm.proxyURL != nil); err != nil {
+				if err = pconn.addTLS(firstHopCtx, firstTLSHost, trace, cm.proxyURL != nil); err != nil {
 					return nil, wrapErr(err)
 				}
 			}
@@ -2330,7 +2376,8 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 	}
 
 	if t.Debugf != nil && cm.proxyURL != nil {
-		t.Debugf("connect %s via proxy %s", cm.targetAddr, cm.proxyURL.String())
+		// Redacted: the proxy URL may carry credentials.
+		t.Debugf("connect %s via proxy %s", cm.targetAddr, cm.proxyURL.Redacted())
 	}
 
 	// Proxy setup.
@@ -2351,7 +2398,7 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 			}
 			d.Authenticate = auth.Authenticate
 		}
-		if _, err := d.DialWithConn(ctx, conn, "tcp", cm.targetAddr); err != nil {
+		if _, err := d.DialWithConn(firstHopCtx, conn, "tcp", cm.targetAddr); err != nil {
 			conn.Close()
 			return nil, err
 		}
@@ -2363,7 +2410,7 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 		if u := cm.proxyURL.User; u != nil {
 			d.UserID = u.Username()
 		}
-		if _, err := d.DialWithConn(ctx, conn, "tcp", cm.targetAddr); err != nil {
+		if _, err := d.DialWithConn(firstHopCtx, conn, "tcp", cm.targetAddr); err != nil {
 			conn.Close()
 			return nil, err
 		}
@@ -2379,7 +2426,7 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 		var hdr http.Header
 		if t.GetProxyConnectHeader != nil {
 			var err error
-			hdr, err = t.GetProxyConnectHeader(ctx, cm.proxyURL, cm.targetAddr)
+			hdr, err = t.GetProxyConnectHeader(firstHopCtx, cm.proxyURL, cm.targetAddr)
 			if err != nil {
 				conn.Close()
 				return nil, err
@@ -2401,11 +2448,10 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 			Header: hdr,
 		}
 
-		// Set a (long) timeout here to make sure we don't block forever
-		// and leak a goroutine if the connection stops replying after
-		// the TCP connect.
-		connectCtx, cancel := testHookProxyConnectTimeout(ctx, 1*time.Minute)
-		defer cancel()
+		// firstHopCtx carries the proxy connect deadline (and the request's
+		// cancellation), so we don't block forever and leak a goroutine if
+		// the connection stops replying after the TCP connect.
+		connectCtx := firstHopCtx
 
 		didReadResponse := make(chan struct{}) // closed after CONNECT write+read is done or fails
 		var (
@@ -2438,7 +2484,7 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 		}
 
 		if t.OnProxyConnectResponse != nil {
-			err = t.OnProxyConnectResponse(ctx, cm.proxyURL, connectReq, resp)
+			err = t.OnProxyConnectResponse(firstHopCtx, cm.proxyURL, connectReq, resp)
 			if err != nil {
 				conn.Close()
 				return nil, err

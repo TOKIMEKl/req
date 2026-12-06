@@ -143,6 +143,14 @@ func (p *countingProxy) stats() (accepted, tunnels int) {
 	return p.accepted, p.tunnels
 }
 
+// liveConns returns the number of open connections on the proxy, client side
+// and upstream side.
+func (p *countingProxy) liveConns() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.conns)
+}
+
 func (p *countingProxy) ownsUpstream(addr string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()

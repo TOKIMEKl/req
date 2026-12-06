@@ -1348,6 +1348,16 @@ func (c *Client) SetTLSHandshakeTimeout(timeout time.Duration) *Client {
 	return c
 }
 
+// SetProxyConnectTimeout sets the maximum amount of time for the proxy phase
+// of a dial (connecting to the proxy and the HTTP CONNECT or SOCKS
+// handshake). It applies even when the client timeout is 0, and canceling
+// the request still aborts it at once. Zero or negative restores the
+// default (1 minute).
+func (c *Client) SetProxyConnectTimeout(timeout time.Duration) *Client {
+	c.Transport.SetProxyConnectTimeout(timeout)
+	return c
+}
+
 // EnableForceHTTP1 enable force using HTTP1 (disabled by default).
 //
 // Attention: This method should not be called when ImpersonateXXX, SetTLSFingerPrint or

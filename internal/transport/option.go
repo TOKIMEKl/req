@@ -71,6 +71,15 @@ type Options struct {
 	// wait for a TLS handshake. Zero means no timeout.
 	TLSHandshakeTimeout time.Duration
 
+	// ProxyConnectTimeout bounds the proxy phase of a dial: connecting to
+	// the proxy, the TLS handshake with an HTTPS proxy and the HTTP CONNECT
+	// or SOCKS handshake. It applies regardless of the request's deadline
+	// and of the client timeout (even when that is 0), so that a proxy which
+	// accepts the connection but never answers cannot hold a dial forever.
+	// The request's context still cancels the proxy phase at any time.
+	// Zero or negative means the default of 1 minute.
+	ProxyConnectTimeout time.Duration
+
 	// DisableKeepAlives, if true, disables HTTP keep-alives and
 	// will only use the connection to the server for a single
 	// HTTP request.
