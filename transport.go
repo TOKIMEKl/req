@@ -2081,9 +2081,17 @@ func (t *Transport) getConn(treq *transportRequest, cm connectMethod) (pc *persi
 		beforeDial: testHookPrePendingDial,
 		afterDial:  testHookPostPendingDial,
 	}
+	// queuedForDial is false when w got an idle connection right away (the
+	// keep-alive fast path): then no dial was queued for it and the cleanup
+	// below needs no lock.
+	queuedForDial := false
 	// Runs after the deferred w.cancel below, once w no longer waits (so no
 	// dial can be started for w anymore).
 	defer func() {
+		if !queuedForDial {
+			dialCancel()
+			return
+		}
 		t.connsPerHostMu.Lock()
 		started, leader := w.dialStarted, w.h2Leader
 		t.connsPerHostMu.Unlock()
@@ -2109,6 +2117,7 @@ func (t *Transport) getConn(treq *transportRequest, cm connectMethod) (pc *persi
 
 	// Queue for idle connection.
 	if delivered := t.queueForIdleConn(w); !delivered {
+		queuedForDial = true
 		t.queueForDial(w)
 	}
 
