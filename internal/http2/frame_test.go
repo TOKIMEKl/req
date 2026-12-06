@@ -61,7 +61,7 @@ func TestFramerWriteReadData(t *testing.T) {
 	var buf bytes.Buffer
 	fw := NewFramer(&buf, nil)
 	fw.WriteData(1, true, []byte("hello world"))
-	
+
 	fr := NewFramer(nil, &buf)
 	f, err := fr.ReadFrame()
 	if err != nil {

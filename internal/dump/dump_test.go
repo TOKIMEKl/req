@@ -23,16 +23,16 @@ type testOptions struct {
 	responseBodyOut   io.Writer
 }
 
-func (o *testOptions) Output() io.Writer             { return o.output }
-func (o *testOptions) RequestHeaderOutput() io.Writer { return o.requestHeaderOut }
-func (o *testOptions) RequestBodyOutput() io.Writer   { return o.requestBodyOut }
+func (o *testOptions) Output() io.Writer               { return o.output }
+func (o *testOptions) RequestHeaderOutput() io.Writer  { return o.requestHeaderOut }
+func (o *testOptions) RequestBodyOutput() io.Writer    { return o.requestBodyOut }
 func (o *testOptions) ResponseHeaderOutput() io.Writer { return o.responseHeaderOut }
-func (o *testOptions) ResponseBodyOutput() io.Writer  { return o.responseBodyOut }
-func (o *testOptions) RequestHeader() bool            { return o.requestHeader }
-func (o *testOptions) RequestBody() bool              { return o.requestBody }
-func (o *testOptions) ResponseHeader() bool           { return o.responseHeader }
-func (o *testOptions) ResponseBody() bool             { return o.responseBody }
-func (o *testOptions) Async() bool                    { return o.async }
+func (o *testOptions) ResponseBodyOutput() io.Writer   { return o.responseBodyOut }
+func (o *testOptions) RequestHeader() bool             { return o.requestHeader }
+func (o *testOptions) RequestBody() bool               { return o.requestBody }
+func (o *testOptions) ResponseHeader() bool            { return o.responseHeader }
+func (o *testOptions) ResponseBody() bool              { return o.responseBody }
+func (o *testOptions) Async() bool                     { return o.async }
 func (o *testOptions) Clone() Options {
 	return &testOptions{
 		output:            o.output,
@@ -51,8 +51,8 @@ func (o *testOptions) Clone() Options {
 func TestDumperSync(t *testing.T) {
 	var buf bytes.Buffer
 	opt := &testOptions{
-		output:         &buf,
-		requestHeader:  true,
+		output:           &buf,
+		requestHeader:    true,
 		requestHeaderOut: &buf,
 	}
 	d := NewDumper(opt)
@@ -65,23 +65,28 @@ func TestDumperSync(t *testing.T) {
 func TestDumperAsync(t *testing.T) {
 	var buf bytes.Buffer
 	opt := &testOptions{
-		output:            &buf,
-		requestHeader:     true,
-		async:             true,
-		requestHeaderOut:  &buf,
+		output:           &buf,
+		requestHeader:    true,
+		async:            true,
+		requestHeaderOut: &buf,
 	}
 	d := NewDumper(opt)
-	go d.Start()
-	defer d.Stop()
+	done := make(chan struct{})
+	go func() {
+		d.Start()
+		close(done)
+	}()
 
 	d.DumpRequestHeader([]byte("GET / HTTP/1.1\r\n"))
-	// Wait for async processing
-	for i := 0; i < 100 && buf.Len() == 0; i++ {
-		d.ch <- nil // trigger check
-		time.Sleep(time.Millisecond)
+	// Stop is queued behind the dump task, so once Start has returned the
+	// task has been written. Reading buf before that would race with the
+	// writer goroutine.
+	d.Stop()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Dumper.Start did not return after Stop")
 	}
-	// Give it a moment to process
-	time.Sleep(50 * time.Millisecond)
 	if buf.String() != "GET / HTTP/1.1\r\n" {
 		t.Fatalf("expected 'GET / HTTP/1.1\\r\\n', got %q", buf.String())
 	}
@@ -114,7 +119,7 @@ func TestDumperCloneNil(t *testing.T) {
 func TestDumperEmptyData(t *testing.T) {
 	var buf bytes.Buffer
 	opt := &testOptions{
-		output:         &buf,
+		output:           &buf,
 		requestHeaderOut: &buf,
 	}
 	d := NewDumper(opt)
@@ -202,8 +207,8 @@ func TestGetDumpersWithContext(t *testing.T) {
 func TestGetResponseHeaderDumpers(t *testing.T) {
 	var buf bytes.Buffer
 	opt := &testOptions{
-		output:           &buf,
-		responseHeader:   true,
+		output:            &buf,
+		responseHeader:    true,
 		responseHeaderOut: &buf,
 	}
 	d := NewDumper(opt)

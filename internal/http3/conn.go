@@ -399,8 +399,8 @@ func (c *Conn) receiveDatagrams() error {
 			return fmt.Errorf("could not read quarter stream id: %w", err)
 		}
 		if c.qlogger != nil {
-		c.qlogger.RecordEvent(qlog.DatagramParsed{
-			QuarterStreamID: quarterStreamID,
+			c.qlogger.RecordEvent(qlog.DatagramParsed{
+				QuarterStreamID: quarterStreamID,
 				Raw: qlog.RawInfo{
 					Length:        len(b),
 					PayloadLength: len(b) - n,

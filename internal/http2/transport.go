@@ -1526,9 +1526,6 @@ func (cs *clientStream) writeRequest(req *http.Request, streamf func(*clientStre
 			}
 		} else {
 			cs.sentEndStream = true
-			for _, dump := range bodyDumps {
-				dump.DumpDefault([]byte("\r\n\r\n"))
-			}
 		}
 	}
 
@@ -1813,11 +1810,22 @@ func (cs *clientStream) writeRequestBody(req *http.Request, dumps []*dump.Dumper
 		defer bufPools[index].Put(&buf)
 	}
 
+	// dumpBodyEnd terminates the request body in the dump. It must run before
+	// the frame carrying END_STREAM is flushed: once the peer sees END_STREAM
+	// it may respond, and the response is dumped from other goroutines.
+	dumpBodyEnd := func() {
+		for _, dump := range dumps {
+			dump.DumpDefault([]byte("\r\n\r\n"))
+		}
+	}
 	writeData := cc.fr.WriteData
 	if len(dumps) > 0 {
 		writeData = func(streamID uint32, endStream bool, data []byte) error {
 			for _, dump := range dumps {
 				dump.DumpRequestBody(data)
+			}
+			if endStream {
+				dumpBodyEnd()
 			}
 			return cc.fr.WriteData(streamID, endStream, data)
 		}
@@ -1917,6 +1925,7 @@ func (cs *clientStream) writeRequestBody(req *http.Request, dumps []*dump.Dumper
 		}
 	}
 
+	dumpBodyEnd()
 	// Two ways to send END_STREAM: either with trailers, or
 	// with an empty DATA frame.
 	if len(trls) > 0 {

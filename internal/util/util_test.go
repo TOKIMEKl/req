@@ -62,10 +62,10 @@ func TestIsStringEmpty(t *testing.T) {
 
 func TestCutString(t *testing.T) {
 	tests := []struct {
-		s, sep   string
-		before   string
-		after    string
-		found    bool
+		s, sep string
+		before string
+		after  string
+		found  bool
 	}{
 		{"a/b/c", "/", "a", "b/c", true},
 		{"abc", "/", "abc", "", false},
@@ -83,10 +83,10 @@ func TestCutString(t *testing.T) {
 
 func TestCutBytes(t *testing.T) {
 	tests := []struct {
-		s, sep  []byte
-		before  []byte
-		after   []byte
-		found   bool
+		s, sep []byte
+		before []byte
+		after  []byte
+		found  bool
 	}{
 		{[]byte("a/b/c"), []byte("/"), []byte("a"), []byte("b/c"), true},
 		{[]byte("abc"), []byte("/"), []byte("abc"), nil, false},

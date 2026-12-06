@@ -360,7 +360,7 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Res
 				if req.ContentLength > 0 {
 					contentLength = req.ContentLength
 				}
-			  dumps := dump.GetDumpers(req.Context(), c.Dump)
+				dumps := dump.GetDumpers(req.Context(), c.Dump)
 				err := c.sendRequestBody(str, req.Body, contentLength, dumps)
 				traceWroteRequest(trace, err)
 				if err != nil {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http/httptrace"
+	"sync"
 	"time"
 )
 
@@ -109,7 +110,8 @@ type TraceInfo struct {
 	LocalAddr net.Addr
 }
 
-type clientTrace struct {
+// traceTimes holds the timestamps collected by a clientTrace.
+type traceTimes struct {
 	getConn              time.Time
 	dnsStart             time.Time
 	dnsDone              time.Time
@@ -122,42 +124,85 @@ type clientTrace struct {
 	gotConnInfo          httptrace.GotConnInfo
 }
 
+// clientTrace collects the httptrace events of a request.
+//
+// The httptrace hooks may be called concurrently from different goroutines
+// and some of them may be called after the request has completed or failed
+// (for example by a dial that is still being torn down), so all access to
+// the collected times goes through mu.
+type clientTrace struct {
+	mu sync.Mutex
+	traceTimes
+}
+
+// snapshot returns a consistent copy of the collected times.
+func (t *clientTrace) snapshot() traceTimes {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.traceTimes
+}
+
+func (t *clientTrace) setEndTime(end time.Time) {
+	t.mu.Lock()
+	t.endTime = end
+	t.mu.Unlock()
+}
+
+func (t *clientTrace) update(fn func(tt *traceTimes)) {
+	t.mu.Lock()
+	fn(&t.traceTimes)
+	t.mu.Unlock()
+}
+
 func (t *clientTrace) createContext(ctx context.Context) context.Context {
 	return httptrace.WithClientTrace(
 		ctx,
 		&httptrace.ClientTrace{
 			DNSStart: func(_ httptrace.DNSStartInfo) {
-				t.dnsStart = time.Now()
+				now := time.Now()
+				t.update(func(tt *traceTimes) { tt.dnsStart = now })
 			},
 			DNSDone: func(_ httptrace.DNSDoneInfo) {
-				t.dnsDone = time.Now()
+				now := time.Now()
+				t.update(func(tt *traceTimes) { tt.dnsDone = now })
 			},
 			ConnectStart: func(_, _ string) {
-				if t.dnsDone.IsZero() {
-					t.dnsDone = time.Now()
-				}
-				if t.dnsStart.IsZero() {
-					t.dnsStart = t.dnsDone
-				}
+				now := time.Now()
+				t.update(func(tt *traceTimes) {
+					if tt.dnsDone.IsZero() {
+						tt.dnsDone = now
+					}
+					if tt.dnsStart.IsZero() {
+						tt.dnsStart = tt.dnsDone
+					}
+				})
 			},
 			ConnectDone: func(net, addr string, err error) {
-				t.connectDone = time.Now()
+				now := time.Now()
+				t.update(func(tt *traceTimes) { tt.connectDone = now })
 			},
 			GetConn: func(_ string) {
-				t.getConn = time.Now()
+				now := time.Now()
+				t.update(func(tt *traceTimes) { tt.getConn = now })
 			},
 			GotConn: func(ci httptrace.GotConnInfo) {
-				t.gotConn = time.Now()
-				t.gotConnInfo = ci
+				now := time.Now()
+				t.update(func(tt *traceTimes) {
+					tt.gotConn = now
+					tt.gotConnInfo = ci
+				})
 			},
 			GotFirstResponseByte: func() {
-				t.gotFirstResponseByte = time.Now()
+				now := time.Now()
+				t.update(func(tt *traceTimes) { tt.gotFirstResponseByte = now })
 			},
 			TLSHandshakeStart: func() {
-				t.tlsHandshakeStart = time.Now()
+				now := time.Now()
+				t.update(func(tt *traceTimes) { tt.tlsHandshakeStart = now })
 			},
 			TLSHandshakeDone: func(_ tls.ConnectionState, _ error) {
-				t.tlsHandshakeDone = time.Now()
+				now := time.Now()
+				t.update(func(tt *traceTimes) { tt.tlsHandshakeDone = now })
 			},
 		},
 	)

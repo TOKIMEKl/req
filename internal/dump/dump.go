@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"sync"
 )
 
 // Options controls the dump behavior.
@@ -120,6 +121,13 @@ func (ds Dumpers) DumpResponseHeader(p []byte) {
 type Dumper struct {
 	Options
 	ch chan *dumpTask
+
+	// mu serializes synchronous writes to the outputs. A single request is
+	// dumped from several goroutines (e.g. the HTTP/2 stream writer, the
+	// connection read loop and the goroutine reading the response body), and
+	// the outputs are usually not safe for concurrent use (bytes.Buffer, a
+	// file, ...).
+	mu sync.Mutex
 }
 
 type dumpTask struct {
@@ -160,6 +168,8 @@ func (d *Dumper) DumpTo(p []byte, output io.Writer) {
 		d.ch <- &dumpTask{Data: b, Output: output}
 		return
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	output.Write(p)
 }
 
