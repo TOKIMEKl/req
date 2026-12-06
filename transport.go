@@ -1072,6 +1072,7 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 		if err != h2internal.ErrNoCachedConn && !h2internal.CanRetryError(err) {
 			if err == nil {
 				resp.Request = origReq
+				t.handleAltSvcResponse(origReq, resp, cm)
 			}
 			return resp, err
 		}
@@ -1180,6 +1181,7 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 			}
 
 			resp.Request = origReq
+			t.handleAltSvcResponse(origReq, resp, cm)
 			return resp, nil
 		}
 
@@ -1240,14 +1242,17 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 	}
 }
 
-// usesProxy reports whether req must go through a proxy. A failing proxy
-// function counts as a proxy too: nothing may be dialed directly then.
-func (t *Transport) usesProxy(req *http.Request) bool {
-	if t.Proxy == nil {
-		return false
+// handleAltSvcResponse starts probing an HTTP/3 alternative advertised by
+// resp, unless the request that received it went through a proxy: the probe
+// dials QUIC directly. cm is the connect method that produced resp (asking
+// the proxy function again could give a different answer).
+func (t *Transport) handleAltSvcResponse(req *http.Request, resp *http.Response, cm connectMethod) {
+	if t.altSvcJar == nil || resp.ProtoMajor == 3 || cm.proxyURL != nil {
+		return
 	}
-	u, err := t.Proxy(req)
-	return err != nil || u != nil
+	if v := resp.Header.Get("alt-svc"); v != "" {
+		t.handleAltSvc(req, v)
+	}
 }
 
 // errHTTP3WithProxy is returned when HTTP/3 is forced for a request that must

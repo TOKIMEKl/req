@@ -306,6 +306,13 @@ func (t *Transport) RoundTripOnlyCachedConn(req *http.Request) (*http.Response, 
 
 // AddConn add a http3 connection, dial new conn if not exists.
 func (t *Transport) AddConn(ctx context.Context, addr string) error {
+	// The Alt-Svc probe calls AddConn before any round trip may have run;
+	// without initialization the dial dereferenced a nil quic.Transport in
+	// the probe goroutine and crashed the process.
+	t.initOnce.Do(func() { t.initErr = t.init() })
+	if t.initErr != nil {
+		return t.initErr
+	}
 	addr = authorityAddr(addr)
 	cl, _, err := t.getClient(ctx, addr, false)
 	if err == nil {
