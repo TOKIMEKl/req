@@ -2059,6 +2059,11 @@ func (t *Transport) getConn(treq *transportRequest, cm connectMethod) (pc *persi
 	// connection first (an idle one), the dial keeps going and its
 	// connection is added to the idle pool, bounded by the request's context
 	// and the dial timeouts.
+	//
+	// dialCancel must always be called, or the dial context stays attached
+	// to the request's (possibly long-lived) parent context: by the dial
+	// goroutine when the dial ends (startDialConnForLocked), and below when
+	// no dial was started for this request.
 	dialCtx, dialCancel := context.WithCancel(ctx)
 
 	w := &wantConn{
@@ -2070,10 +2075,21 @@ func (t *Transport) getConn(treq *transportRequest, cm connectMethod) (pc *persi
 		beforeDial: testHookPrePendingDial,
 		afterDial:  testHookPostPendingDial,
 	}
-	// Runs after the deferred w.cancel below, once w no longer waits.
+	// Runs after the deferred w.cancel below, once w no longer waits (so no
+	// dial can be started for w anymore).
 	defer func() {
-		if w.h2Leader {
-			t.releaseUnstartedH2Leader(w)
+		t.connsPerHostMu.Lock()
+		started, leader := w.dialStarted, w.h2Leader
+		t.connsPerHostMu.Unlock()
+		if started {
+			return // the dial goroutine releases dialCtx and its state
+		}
+		dialCancel()
+		if leader {
+			// w was elected to lead a coalesced dial that will never run
+			// (it waited for a MaxConnsPerHost slot and was served
+			// otherwise, or gave up): release the requests waiting for it.
+			t.h2DialDone(w, nil, errH2DialAbandoned, true)
 		}
 	}()
 	defer func() {
@@ -2134,13 +2150,19 @@ func (t *Transport) getConn(treq *transportRequest, cm connectMethod) (pc *persi
 // queueForDial queues w to wait for permission to begin dialing.
 // Once w receives permission to dial, it will do so in a separate goroutine.
 func (t *Transport) queueForDial(w *wantConn) {
+	t.queueForDialOpt(w, true)
+}
+
+// queueForDialOpt is queueForDial; coalesce=false makes w dial on its own
+// even in HTTP/2 single-connection mode.
+func (t *Transport) queueForDialOpt(w *wantConn, coalesce bool) {
 	w.beforeDial()
 
 	t.connsPerHostMu.Lock()
 	defer t.connsPerHostMu.Unlock()
 
-	if t.coalesceH2DialLocked(w) {
-		return // w waits for the connection being dialed
+	if coalesce && t.coalesceH2DialLocked(w) {
+		return // w waits for the connection being dialed (or no longer waits)
 	}
 
 	if t.MaxConnsPerHost <= 0 {
@@ -2196,7 +2218,7 @@ func (t *Transport) dialConnFor(w *wantConn) {
 	if ctx == nil {
 		t.decConnsPerHost(w.key)
 		if w.h2Leader {
-			t.h2DialDone(w, nil, errH2DialAbandoned)
+			t.h2DialDone(w, nil, errH2DialAbandoned, true)
 		}
 		return
 	}
@@ -2207,6 +2229,9 @@ func (t *Transport) dialConnFor(w *wantConn) {
 		err = sleepCtx(ctx, w.dialDelay)
 	}
 	if err == nil {
+		if w.h2Leader {
+			t.h2DialStarting(w)
+		}
 		pc, err = t.dialConn(ctx, w.cm)
 	}
 	delivered := w.tryDeliver(pc, err, time.Time{})
@@ -2220,7 +2245,9 @@ func (t *Transport) dialConnFor(w *wantConn) {
 		t.decConnsPerHost(w.key)
 	}
 	if w.h2Leader {
-		t.h2DialDone(w, pc, err)
+		// A dial error after the dial context ended was caused by the
+		// leader's request going away, not by the dial target.
+		t.h2DialDone(w, pc, err, err != nil && ctx.Err() != nil)
 	}
 }
 
@@ -2228,24 +2255,40 @@ func (t *Transport) dialConnFor(w *wantConn) {
 // the dial started.
 var errH2DialAbandoned = errors.New("req: dial abandoned")
 
+// h2NotH2TTL is how long a connect method whose connection turned out to be
+// HTTP/1 is exempt from dial coalescing; h2FailureTTL is how long failed
+// coalesced dials are remembered (see h2DialDone).
+const (
+	h2NotH2TTL   = time.Minute
+	h2FailureTTL = 10 * time.Second
+)
+
 // h2DialState tracks the dial of the HTTP/2 connection of one connect method
 // in single-connection mode. Guarded by Transport.connsPerHostMu.
 type h2DialState struct {
 	leader    *wantConn   // the pending or running dial, nil if none
 	followers []*wantConn // requests waiting for it instead of dialing
-	lastDial  time.Time   // when the last dial started (or will start)
+	lastDial  time.Time   // when the last dial actually started
 	notH2     bool        // the last connection was HTTP/1: don't coalesce
+	failures  int         // consecutive failed dials
+	gen       uint64      // incremented when a dial ends, see h2DialDone
 }
 
 // coalesceH2DialLocked implements HTTP/2 single-connection mode for connect
 // methods that may use HTTP/2: one dial per connect method at a time, the
 // other requests wait for its connection, which is HTTP/2 and therefore
 // shared with them through the idle pool (they are queued in idleConnWait).
-// Consecutive dials are spaced by h2ReconnectInterval. It reports whether w
-// was made to wait. t.connsPerHostMu must be held.
+// Consecutive dials are spaced by h2ReconnectInterval, counted from the last
+// dial that actually started. It reports whether w must not dial now (it
+// follows the dial in progress, or no longer waits at all).
+// t.connsPerHostMu must be held.
 func (t *Transport) coalesceH2DialLocked(w *wantConn) bool {
 	if !t.h2SingleConn || t.DisableKeepAlives || !t.mayUseH2(w.cm) {
 		return false
+	}
+	if !w.waiting() {
+		// Its request is gone: never elect it, its dial would not run.
+		return true
 	}
 	st := t.h2Dials[w.key]
 	if st == nil {
@@ -2264,38 +2307,36 @@ func (t *Transport) coalesceH2DialLocked(w *wantConn) bool {
 	}
 	st.leader = w
 	w.h2Leader = true
-	now := time.Now()
-	start := now
 	if d := t.h2ReconnectInterval; d > 0 && !st.lastDial.IsZero() {
-		if next := st.lastDial.Add(d); next.After(now) {
-			start = next
-			w.dialDelay = next.Sub(now)
+		if wait := time.Until(st.lastDial.Add(d)); wait > 0 {
+			w.dialDelay = wait
 		}
 	}
-	st.lastDial = start
 	return false
 }
 
-// releaseUnstartedH2Leader ends the coalesced dial led by w when w's request
-// is done although its dial never started (it was waiting for a
-// MaxConnsPerHost slot and got a connection otherwise, or gave up): that
-// dial will never run, so the requests waiting for it must not keep
-// waiting. w no longer waits, so its dial cannot start anymore.
-func (t *Transport) releaseUnstartedH2Leader(w *wantConn) {
+// h2DialStarting records that the coalesced dial led by w starts now (after
+// its pacing delay, if any).
+func (t *Transport) h2DialStarting(w *wantConn) {
 	t.connsPerHostMu.Lock()
-	started := w.dialStarted
-	t.connsPerHostMu.Unlock()
-	if !started {
-		t.h2DialDone(w, nil, errH2DialAbandoned)
+	defer t.connsPerHostMu.Unlock()
+	if st := t.h2Dials[w.key]; st != nil && st.leader == w {
+		st.lastDial = time.Now()
 	}
 }
 
-// h2DialDone ends the coalesced dial led by leader. The requests that waited
-// for it and were not served (the dial failed, the connection is HTTP/1, or
-// it could not be shared) get a connection from the idle pool, or dial (or
-// follow a new dial) themselves. Calls for a dial that already ended are
-// no-ops.
-func (t *Transport) h2DialDone(leader *wantConn, pc *persistConn, err error) {
+// h2DialDone ends the coalesced dial led by leader; calls for a dial that
+// already ended are no-ops. abandoned reports that the dial did not run or
+// was aborted because the leader's own request went away. The requests that
+// waited for the dial and were not served get a connection from the idle
+// pool if there is one, and otherwise:
+//   - the connection is HTTP/1 (it cannot be shared): they dial on their
+//     own, concurrently, as without single-connection mode;
+//   - the dial was abandoned: they follow a new dial;
+//   - the dial failed: they follow one new (paced) dial, and if that fails
+//     too, they get its error. A failing host costs at most two dial
+//     attempts per wave of requests, without serializing them.
+func (t *Transport) h2DialDone(leader *wantConn, pc *persistConn, err error, abandoned bool) {
 	key := leader.key
 	t.connsPerHostMu.Lock()
 	st := t.h2Dials[key]
@@ -2306,18 +2347,49 @@ func (t *Transport) h2DialDone(leader *wantConn, pc *persistConn, err error) {
 	followers := st.followers
 	st.followers = nil
 	st.leader = nil
-	if err == nil {
+	st.gen++
+	coalesce := true
+	var shareErr error
+	switch {
+	case err == nil:
+		st.failures = 0
 		st.notH2 = pc.alt == nil
+		coalesce = !st.notH2
+	case abandoned:
+	default:
+		st.failures++
+		if st.failures >= 2 {
+			shareErr = err
+		}
 	}
-	if d := t.h2ReconnectInterval; d <= 0 {
+	// Keep the state as long as it is useful: for pacing (until the
+	// reconnect interval has passed), to skip coalescing for HTTP/1 connect
+	// methods (h2NotH2TTL) and to count consecutive failures
+	// (h2FailureTTL); then forget it, so that the map does not grow with
+	// every host ever used.
+	now := time.Now()
+	var keepUntil time.Time
+	if d := t.h2ReconnectInterval; d > 0 && !st.lastDial.IsZero() {
+		keepUntil = st.lastDial.Add(d)
+	}
+	if st.notH2 {
+		if until := now.Add(h2NotH2TTL); until.After(keepUntil) {
+			keepUntil = until
+		}
+	}
+	if st.failures > 0 {
+		if until := now.Add(h2FailureTTL); until.After(keepUntil) {
+			keepUntil = until
+		}
+	}
+	if !keepUntil.After(now) {
 		delete(t.h2Dials, key)
 	} else {
-		// Keep the state for pacing until the interval has passed.
-		last := st.lastDial
-		time.AfterFunc(time.Until(last.Add(d)), func() {
+		gen := st.gen
+		time.AfterFunc(keepUntil.Sub(now), func() {
 			t.connsPerHostMu.Lock()
 			defer t.connsPerHostMu.Unlock()
-			if t.h2Dials[key] == st && st.leader == nil && st.lastDial.Equal(last) {
+			if t.h2Dials[key] == st && st.leader == nil && st.gen == gen {
 				delete(t.h2Dials, key)
 			}
 		})
@@ -2328,10 +2400,14 @@ func (t *Transport) h2DialDone(leader *wantConn, pc *persistConn, err error) {
 		if !f.waiting() {
 			continue
 		}
+		if shareErr != nil {
+			f.tryDeliver(nil, shareErr, time.Time{})
+			continue
+		}
 		if t.queueForIdleConn(f) {
 			continue
 		}
-		t.queueForDial(f)
+		t.queueForDialOpt(f, coalesce)
 	}
 }
 
