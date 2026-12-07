@@ -1166,8 +1166,10 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 		}
 
 		var resp *http.Response
+		var h2Start time.Time
 		if t.forceHttpVersion != h1 && pconn.alt != nil {
 			// HTTP/2 path.
+			h2Start = time.Now()
 			resp, err = pconn.alt.RoundTrip(req)
 		} else {
 			resp, err = pconn.roundTrip(treq)
@@ -1195,9 +1197,13 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 			// therefore through the proxy.
 			switch {
 			case h2internal.IsNoCachedConnError(err):
-				// The connection went away (GOAWAY, read error, failed
-				// health check, ...) after it was handed to us.
-				if t.removeIdleConn(pconn) {
+				// No usable connection was left when pconn looked for one:
+				// they went away (GOAWAY, read error, failed health check,
+				// ...) or are full. That makes every HTTP/2 handle that was
+				// idle by then as useless as pconn, so drop them together:
+				// trying them one by one would cost a retry each, and there
+				// can be more of them than retries.
+				for n := t.removeIdleH2Conns(pconn, h2Start); n > 0; n-- {
 					t.decConnsPerHost(pconn.cacheKey)
 				}
 				err = h2Retries.notSent(err)
@@ -1838,6 +1844,39 @@ func (t *Transport) removeIdleConnLocked(pconn *persistConn) bool {
 			removed = true
 			break
 		}
+	}
+	return removed
+}
+
+// removeIdleH2Conns removes pconn, an HTTP/2 handle, from the idle pool, and
+// with it every other HTTP/2 handle of the same connect method that was
+// already idle at idleBefore. It reports how many handles it removed; each
+// of them held a MaxConnsPerHost slot.
+//
+// HTTP/2 handles are interchangeable: every dial that ends up on HTTP/2
+// leaves one in the idle pool (up to MaxIdleConnsPerHost), and all of them
+// send requests on whatever HTTP/2 connections are registered for the
+// connect method (see addH2Conn). Handles that became idle later are kept:
+// they may belong to a connection made since.
+func (t *Transport) removeIdleH2Conns(pconn *persistConn, idleBefore time.Time) (removed int) {
+	t.idleMu.Lock()
+	defer t.idleMu.Unlock()
+	key := pconn.cacheKey
+	pconns := t.idleConn[key]
+	kept := pconns[:0]
+	for _, pc := range pconns {
+		if pc != pconn && (pc.alt == nil || !pc.idleAt.Before(idleBefore)) {
+			kept = append(kept, pc)
+			continue
+		}
+		t.idleLRU.remove(pc)
+		removed++
+	}
+	clear(pconns[len(kept):])
+	if len(kept) == 0 {
+		delete(t.idleConn, key)
+	} else {
+		t.idleConn[key] = kept
 	}
 	return removed
 }
