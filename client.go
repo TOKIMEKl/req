@@ -1307,6 +1307,8 @@ func (c *Client) EnableForceHTTP1() *Client {
 }
 
 // EnableForceHTTP2 enable force using HTTP2 for https requests (disabled by default).
+// Requests for http URLs fail with "http2: unsupported scheme", unless
+// EnableH2C is set as well (HTTP/2 over cleartext with prior knowledge).
 //
 // Attention: This method should not be called when ImpersonateXXX, SetTLSFingerPrint or
 // SetTLSHandshake and other methods that will customize the tls handshake are called.

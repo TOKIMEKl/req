@@ -621,7 +621,9 @@ func (t *Transport) EnableForceHTTP1() *Transport {
 }
 
 // EnableForceHTTP2 enable force using HTTP2 for https requests
-// (disabled by default).
+// (disabled by default). Requests for http URLs fail with
+// "http2: unsupported scheme", unless EnableH2C is set as well (HTTP/2 over
+// cleartext with prior knowledge).
 func (t *Transport) EnableForceHTTP2() *Transport {
 	t.forceHttpVersion = h2
 	return t
@@ -1065,6 +1067,13 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 		}
 		return t.t3.RoundTrip(req)
 	}
+	if t.forceHttpVersion == h2 && scheme != "https" && !(scheme == "http" && t.Options.EnableH2C) {
+		// Forced HTTP/2 needs TLS, or EnableH2C for cleartext with prior
+		// knowledge. Fail like the HTTP/2 transport always did for other
+		// URLs, rather than quietly sending the request as HTTP/1.1.
+		closeBody(req)
+		return nil, errH2UnsupportedScheme
+	}
 
 	origReq := req
 	req = setupRewindBody(req)
@@ -1267,6 +1276,10 @@ func (t *Transport) handleAltSvcResponse(req *http.Request, resp *http.Response,
 // go through a proxy: QUIC cannot be tunneled through the supported proxy
 // protocols, and silently bypassing the proxy is not acceptable.
 var errHTTP3WithProxy = errors.New("req: HTTP/3 cannot be used for a request that goes through a proxy")
+
+// errH2UnsupportedScheme is returned when HTTP/2 is forced for a URL that it
+// cannot be used with (same text as the HTTP/2 transport's own error).
+var errH2UnsupportedScheme = errors.New("http2: unsupported scheme")
 
 // mayUseH2 reports whether requests for cm may be sent on HTTP/2 connections.
 func (t *Transport) mayUseH2(cm connectMethod) bool {
