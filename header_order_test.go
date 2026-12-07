@@ -242,10 +242,11 @@ func TestImpersonateHTTP1HostFirst(t *testing.T) {
 		name        string
 		impersonate func(*Client) *Client
 		order       []string
+		headers     map[string]string
 	}{
-		{"chrome", (*Client).ImpersonateChrome, chromeHeaderOrder},
-		{"firefox", (*Client).ImpersonateFirefox, firefoxHeaderOrder},
-		{"safari", (*Client).ImpersonateSafari, safariHeaderOrder},
+		{"chrome", (*Client).ImpersonateChrome, chromeHeaderOrder, chromeHeaders},
+		{"firefox", (*Client).ImpersonateFirefox, firefoxHeaderOrder, firefoxHeaders},
+		{"safari", (*Client).ImpersonateSafari, safariHeaderOrder, safariHeaders},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := tc.impersonate(C().SetProxy(nil))
@@ -253,10 +254,12 @@ func TestImpersonateHTTP1HostFirst(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := headerNames(resp.String())
-			sent := make(map[string]bool, len(got))
-			for _, name := range got {
-				sent[name] = true
+			// What must be sent, independently of what arrived: Host, then
+			// the profile's own headers and the Accept-Encoding that the
+			// transport adds, in the profile's order.
+			sent := map[string]bool{"accept-encoding": true}
+			for name := range tc.headers {
+				sent[strings.ToLower(name)] = true
 			}
 			want := []string{"host"}
 			for _, name := range tc.order {
@@ -264,7 +267,10 @@ func TestImpersonateHTTP1HostFirst(t *testing.T) {
 					want = append(want, name)
 				}
 			}
-			if !reflect.DeepEqual(got, want) {
+			if len(want) != len(sent)+1 {
+				t.Fatalf("the profile's header order %v does not list all of its headers", tc.order)
+			}
+			if got := headerNames(resp.String()); !reflect.DeepEqual(got, want) {
 				t.Fatalf("got %v, want %v", got, want)
 			}
 		})
