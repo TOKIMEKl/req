@@ -1209,12 +1209,10 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 				// No usable connection was left when pconn looked for one:
 				// they went away (GOAWAY, read error, failed health check,
 				// ...) or are full. That makes every HTTP/2 handle that was
-				// idle by then as useless as pconn, so drop them together:
+				// idle by then as useless as pconn, so retire them together:
 				// trying them one by one would cost a retry each, and there
 				// can be more of them than retries.
-				for n := t.removeIdleH2Conns(pconn, h2Start); n > 0; n-- {
-					t.decConnsPerHost(pconn.cacheKey)
-				}
+				t.retireH2Conns(pconn, h2Start)
 				err = h2Retries.notSent(err)
 			case h2internal.IsConnUnusableError(err):
 				// Nothing was sent: the connection started closing.
@@ -1657,6 +1655,11 @@ func (t *Transport) tryPutIdleConn(pconn *persistConn) error {
 	if pconn.alt != nil && t.idleLRU.m[pconn] != nil {
 		return nil
 	}
+	// An HTTP/2 handle may have been retired (see retireH2Conns, which holds
+	// idleMu) since the check above: it must not come back.
+	if pconn.alt != nil && pconn.isBroken() {
+		return errConnBroken
+	}
 
 	// Deliver pconn to goroutine waiting for idle connection, if any.
 	// (They may be actively dialing, but this conn is ready first.
@@ -1861,17 +1864,24 @@ func (t *Transport) removeIdleConnLocked(pconn *persistConn) bool {
 	return removed
 }
 
-// removeIdleH2Conns removes pconn, an HTTP/2 handle, from the idle pool, and
-// with it every other HTTP/2 handle of the same connect method that was
-// already idle at idleBefore. It reports how many handles it removed; each
-// of them held a MaxConnsPerHost slot.
+// errH2ConnRetired closes HTTP/2 handles that found no usable connection.
+var errH2ConnRetired = errors.New("http: HTTP/2 handle retired, no usable connection")
+
+// retireH2Conns retires pconn, an HTTP/2 handle, and with it every other
+// HTTP/2 handle of the same connect method that was already in the idle pool
+// at idleBefore.
 //
 // HTTP/2 handles are interchangeable: every dial that ends up on HTTP/2
 // leaves one in the idle pool (up to MaxIdleConnsPerHost), and all of them
 // send requests on whatever HTTP/2 connections are registered for the
 // connect method (see addH2Conn). Handles that became idle later are kept:
 // they may belong to a connection made since.
-func (t *Transport) removeIdleH2Conns(pconn *persistConn, idleBefore time.Time) (removed int) {
+//
+// A retired handle is closed, which gives its MaxConnsPerHost slot back
+// exactly once and keeps it out of the idle pool for good: other requests
+// may still hold it (the idle pool hands HTTP/2 handles out without removing
+// them) and return it when they give up, see wantConn.cancel.
+func (t *Transport) retireH2Conns(pconn *persistConn, idleBefore time.Time) {
 	t.idleMu.Lock()
 	defer t.idleMu.Unlock()
 	key := pconn.cacheKey
@@ -1883,7 +1893,7 @@ func (t *Transport) removeIdleH2Conns(pconn *persistConn, idleBefore time.Time) 
 			continue
 		}
 		t.idleLRU.remove(pc)
-		removed++
+		pc.close(errH2ConnRetired)
 	}
 	clear(pconns[len(kept):])
 	if len(kept) == 0 {
@@ -1891,7 +1901,9 @@ func (t *Transport) removeIdleH2Conns(pconn *persistConn, idleBefore time.Time) 
 	} else {
 		t.idleConn[key] = kept
 	}
-	return removed
+	// Also when pconn was not in the pool: its dial may not have added it
+	// yet, and then must not.
+	pconn.close(errH2ConnRetired)
 }
 
 var zeroDialer net.Dialer
