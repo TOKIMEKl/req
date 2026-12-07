@@ -10,6 +10,18 @@ type KeyValues struct {
 	Values []string
 }
 
+// IsListed reports whether key is one of orderedKeys, compared like
+// SortKeyValues compares keys (case-insensitive).
+func IsListed(orderedKeys []string, key string) bool {
+	key = textproto.CanonicalMIMEHeaderKey(key)
+	for _, k := range orderedKeys {
+		if textproto.CanonicalMIMEHeaderKey(k) == key {
+			return true
+		}
+	}
+	return false
+}
+
 // SortKeyValues orders kvs by orderedKeys (case-insensitive): the listed
 // keys come first, in the listed order, followed by the keys that are not
 // listed, sorted by name. The result is deterministic, which matters for

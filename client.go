@@ -949,7 +949,8 @@ func (c *Client) SetCommonHeadersNonCanonical(hdrs map[string]string) *Client {
 // SetCommonHeaderOrder set the order of the http header requests fired from the
 // client (case-insensitive). A request's own order (Request.SetHeaderOrder)
 // takes precedence; header fields that are not listed follow the listed
-// ones, sorted by name. Calling it again replaces the order.
+// ones, sorted by name, except that Host stays the first header of an
+// HTTP/1.1 request unless it is listed. Calling it again replaces the order.
 // For example:
 //
 //	client.R().SetCommonHeaderOrder(

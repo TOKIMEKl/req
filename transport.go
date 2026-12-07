@@ -454,9 +454,10 @@ func (t *Transport) SetHTTP2WriteByteTimeout(timeout time.Duration) *Transport {
 // (case-insensitive) for HTTP/1.1, HTTP/2 and HTTP/3. It applies to requests
 // that do not carry their own order (Request.SetHeaderOrder, or
 // HeaderOderKey in an http.Request's Header), which always take precedence.
-// Header fields that are not listed follow the listed ones, sorted by name.
-// The order control keys are never sent. Calling it again replaces the
-// order; no keys disables it.
+// Header fields that are not listed follow the listed ones, sorted by name,
+// except that Host stays the first header of an HTTP/1.1 request unless it
+// is listed. The order control keys are never sent. Calling it again
+// replaces the order; no keys disables it.
 func (t *Transport) SetCommonHeaderOrder(keys ...string) *Transport {
 	t.HeaderOrder = append([]string(nil), keys...)
 	return t
@@ -3741,8 +3742,16 @@ func (pc *persistConn) writeRequest(r *http.Request, w io.Writer, usingProxy boo
 	} else {
 		writeHeader = _writeHeader
 	}
-	// Header lines
-	err = writeHeader("Host", host)
+	// Header lines.
+	//
+	// Host comes first unless the order positions it explicitly: an order
+	// that does not mention it (e.g. one taken from an HTTP/2 capture, where
+	// :authority replaces Host) must not move it behind the listed headers.
+	writeHost := writeHeader
+	if sort && !header.IsListed(headerOrder, "Host") {
+		writeHost = _writeHeader
+	}
+	err = writeHost("Host", host)
 	if err != nil {
 		return err
 	}

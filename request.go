@@ -556,6 +556,9 @@ const (
 )
 
 // SetHeaderOrder set the order of the http header (case-insensitive).
+// Header fields that are not listed follow the listed ones, sorted by name,
+// except that Host stays the first header of an HTTP/1.1 request unless it
+// is listed.
 // For example:
 //
 //	client.R().SetHeaderOrder(

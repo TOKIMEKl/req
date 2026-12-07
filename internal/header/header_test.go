@@ -72,6 +72,25 @@ func TestSortKeyValuesUnorderedFallback(t *testing.T) {
 	}
 }
 
+func TestIsListed(t *testing.T) {
+	order := []string{"user-agent", "X-Custom", "HOST"}
+	for key, want := range map[string]bool{
+		"Host":       true,
+		"host":       true,
+		"User-Agent": true,
+		"x-custom":   true,
+		"Accept":     false,
+		"":           false,
+	} {
+		if got := IsListed(order, key); got != want {
+			t.Errorf("IsListed(%q) = %v, want %v", key, got, want)
+		}
+	}
+	if IsListed(nil, "Host") {
+		t.Error("IsListed(nil) = true")
+	}
+}
+
 func TestConstants(t *testing.T) {
 	if DefaultUserAgent == "" {
 		t.Fatal("DefaultUserAgent should not be empty")

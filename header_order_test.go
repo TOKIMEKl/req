@@ -173,3 +173,100 @@ func TestHeaderOrderTransportOnly(t *testing.T) {
 		t.Fatalf("request order: got %v, want %v", got, want)
 	}
 }
+
+// Host is the first header line of an HTTP/1.1 request unless the order
+// positions it explicitly. Orders that do not mention it (typically taken
+// from an HTTP/2 capture, where :authority replaces Host) must not push it
+// behind every listed header: no browser does that, and it was not the case
+// before unlisted headers were sorted deterministically.
+func TestHeaderOrderHTTP1HostFirstWhenUnlisted(t *testing.T) {
+	url := rawHTTP1Server(t)
+	hdrs := map[string]string{"X-A": "1", "X-B": "2", "Accept": "*/*", "X-Unlisted": "u"}
+
+	// Client-level order.
+	c := C().SetProxy(nil).SetCommonHeaderOrder("user-agent", "accept", "x-b", "x-a")
+	resp, err := c.R().SetHeaders(hdrs).Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"host", "user-agent", "accept", "x-b", "x-a", "accept-encoding", "x-unlisted"}
+	if got := headerNames(resp.String()); !reflect.DeepEqual(got, want) {
+		t.Fatalf("common order: got %v, want %v", got, want)
+	}
+
+	// Request-level order, with a body (Content-Length is unlisted too and
+	// keeps its place among the other unlisted headers).
+	resp, err = c.R().SetHeaders(hdrs).SetHeaderOrder("x-a", "x-b").SetBody("hello").Post(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = []string{"host", "x-a", "x-b", "accept", "accept-encoding", "content-length", "content-type", "user-agent", "x-unlisted"}
+	if got := headerNames(resp.String()); !reflect.DeepEqual(got, want) {
+		t.Fatalf("request order: got %v, want %v", got, want)
+	}
+
+	// Listing Host still positions it, anywhere.
+	resp, err = c.R().SetHeaders(hdrs).SetHeaderOrder("x-a", "HOST", "x-b").Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = []string{"x-a", "host", "x-b", "accept", "accept-encoding", "user-agent", "x-unlisted"}
+	if got := headerNames(resp.String()); !reflect.DeepEqual(got, want) {
+		t.Fatalf("listed host: got %v, want %v", got, want)
+	}
+
+	// The Transport alone, driven with net/http requests.
+	hc := &http.Client{Transport: T().SetProxy(nil).SetCommonHeaderOrder("x-first", "user-agent")}
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("X-First", "1")
+	req.Header.Set("User-Agent", "ua")
+	hresp, err := hc.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hresp.Body.Close()
+	var b strings.Builder
+	bufio.NewReader(hresp.Body).WriteTo(&b)
+	want = []string{"host", "x-first", "user-agent", "accept-encoding"}
+	if got := headerNames(b.String()); !reflect.DeepEqual(got, want) {
+		t.Fatalf("transport order: got %v, want %v", got, want)
+	}
+}
+
+// The built-in browser profiles keep Host first when they fall back to
+// HTTP/1.1, whether their header order lists it (Chrome) or not (Firefox,
+// Safari), followed by the profile's headers in the profile's order.
+func TestImpersonateHTTP1HostFirst(t *testing.T) {
+	url := rawHTTP1Server(t)
+	for _, tc := range []struct {
+		name        string
+		impersonate func(*Client) *Client
+		order       []string
+	}{
+		{"chrome", (*Client).ImpersonateChrome, chromeHeaderOrder},
+		{"firefox", (*Client).ImpersonateFirefox, firefoxHeaderOrder},
+		{"safari", (*Client).ImpersonateSafari, safariHeaderOrder},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := tc.impersonate(C().SetProxy(nil))
+			resp, err := c.R().Get(url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := headerNames(resp.String())
+			sent := make(map[string]bool, len(got))
+			for _, name := range got {
+				sent[name] = true
+			}
+			want := []string{"host"}
+			for _, name := range tc.order {
+				if name != "host" && sent[name] {
+					want = append(want, name)
+				}
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+		})
+	}
+}
