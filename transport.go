@@ -621,9 +621,11 @@ func (t *Transport) EnableForceHTTP1() *Transport {
 }
 
 // EnableForceHTTP2 enable force using HTTP2 for https requests
-// (disabled by default). Requests for http URLs fail with
+// (disabled by default). Requests that cannot be sent over HTTP/2 fail
+// instead of using another protocol: those for http URLs with
 // "http2: unsupported scheme", unless EnableH2C is set as well (HTTP/2 over
-// cleartext with prior knowledge).
+// cleartext with prior knowledge), and WebSocket upgrades with
+// "http2: invalid Upgrade request header".
 func (t *Transport) EnableForceHTTP2() *Transport {
 	t.forceHttpVersion = h2
 	return t
@@ -1038,6 +1040,15 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 		req.Header = make(http.Header)
 	}
 
+	if t.forceHttpVersion == h2 {
+		// Refuse what HTTP/2 cannot carry before anything is looked up or
+		// dialed for it (proxy function, Alt-Svc, connections).
+		if err := t.forcedH2Error(req); err != nil {
+			closeBody(req)
+			return nil, err
+		}
+	}
+
 	// Resolve the proxy of the first attempt before picking a protocol or a
 	// cached connection: HTTP/3 cannot be proxied, and cached HTTP/2
 	// connections are only eligible if they were made through the same
@@ -1066,13 +1077,6 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 			return nil, errHTTP3WithProxy
 		}
 		return t.t3.RoundTrip(req)
-	}
-	if t.forceHttpVersion == h2 && scheme != "https" && !(scheme == "http" && t.Options.EnableH2C) {
-		// Forced HTTP/2 needs TLS, or EnableH2C for cleartext with prior
-		// knowledge. Fail like the HTTP/2 transport always did for other
-		// URLs, rather than quietly sending the request as HTTP/1.1.
-		closeBody(req)
-		return nil, errH2UnsupportedScheme
 	}
 
 	origReq := req
@@ -1278,6 +1282,23 @@ var errHTTP3WithProxy = errors.New("req: HTTP/3 cannot be used for a request tha
 // errH2UnsupportedScheme is returned when HTTP/2 is forced for a URL that it
 // cannot be used with (same text as the HTTP/2 transport's own error).
 var errH2UnsupportedScheme = errors.New("http2: unsupported scheme")
+
+// forcedH2Error returns the error for a request that cannot be sent over
+// HTTP/2 while HTTP/2 is forced (EnableForceHTTP2), or nil. Such a request
+// fails, with the error the HTTP/2 transport gives for it, rather than being
+// sent as HTTP/1.1 without notice:
+//   - a URL that is not https, nor http with EnableH2C (prior knowledge);
+//   - a WebSocket upgrade, which is otherwise routed to HTTP/1.1 connections
+//     (see requestRequiresHTTP1).
+func (t *Transport) forcedH2Error(req *http.Request) error {
+	if s := req.URL.Scheme; s != "https" && !(s == "http" && t.Options.EnableH2C) {
+		return errH2UnsupportedScheme
+	}
+	if requestRequiresHTTP1(req) {
+		return fmt.Errorf("http2: invalid Upgrade request header: %q", req.Header["Upgrade"])
+	}
+	return nil
+}
 
 // mayUseH2 reports whether requests for cm may be sent on HTTP/2 connections.
 func (t *Transport) mayUseH2(cm connectMethod) bool {
