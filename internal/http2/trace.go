@@ -9,6 +9,8 @@ import (
 	"net/http/httptrace"
 	"net/textproto"
 	"time"
+
+	"github.com/imroc/req/v3/internal/netutil"
 )
 
 func traceHasWroteHeaderField(trace *httptrace.ClientTrace) bool {
@@ -28,12 +30,16 @@ func traceGot1xxResponseFunc(trace *httptrace.ClientTrace) func(int, textproto.M
 	return nil
 }
 
-func traceGetConn(req *http.Request, hostPort string) {
+// traceGetConn calls the GetConn hook with the "host:port" of the request's
+// authority. The connection pool key must not be passed to the hook: with the
+// req Transport it is a connect method key, which is not a host:port and
+// embeds the proxy URL, including its credentials.
+func traceGetConn(req *http.Request) {
 	trace := httptrace.ContextClientTrace(req.Context())
 	if trace == nil || trace.GetConn == nil {
 		return
 	}
-	trace.GetConn(hostPort)
+	trace.GetConn(netutil.AuthorityAddr(req.URL.Scheme, req.URL.Host))
 }
 
 func traceGotConn(req *http.Request, cc *ClientConn, reused bool) {
